@@ -1,0 +1,60 @@
+from typing import TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from .classes import IsochroneFamily
+import numpy as np
+
+
+def fitting_mean(IsoFam: "IsochroneFamily", obs_x):
+    d2s = np.zeros(len(IsoFam.files), dtype=float)
+    for i, tree in enumerate(IsoFam.mag_col_trees):
+        dist_2 = tree.query(obs_x)[0] ** 2
+        d2s[i] = np.mean(dist_2)
+    ind_iso_best = np.argmin(d2s)
+    iso_best = IsoFam.load_isochrone(ind_iso_best)
+    return d2s, ind_iso_best, iso_best
+
+
+def fitting_med(IsoFam: "IsochroneFamily", obs_x):
+    d2s = np.zeros(len(IsoFam.files), dtype=float)
+    for i, tree in enumerate(IsoFam.mag_col_trees):
+        dist_2 = tree.query(obs_x)[0] ** 2
+        d2s[i] = np.median(dist_2)
+    ind_iso_best = np.argmin(d2s)
+    iso_best = IsoFam.load_isochrone(ind_iso_best)
+    return d2s, ind_iso_best, iso_best
+
+
+def fitting_percent(IsoFam: "IsochroneFamily", obs_x, p=75):
+    d2s = np.zeros(len(IsoFam.files), dtype=float)
+    # N = obs_x.shape[0]
+    for i, tree in enumerate(IsoFam.mag_col_trees):
+        dist_2 = tree.query(obs_x, sqr_dists=True)[0]
+        d2_cut = np.nanpercentile(dist_2, [p])
+        dist_2[d2_cut < dist_2] = d2_cut
+        d2s[i] = np.mean(dist_2)
+    ind_iso_best = np.argmin(d2s)
+    iso_best = IsoFam.load_isochrone(ind_iso_best)
+    return d2s, ind_iso_best, iso_best
+
+
+def fitting_robust(
+    IsoFam: "IsochroneFamily", obs_x, p_start=75, p_min=50, verbose=True
+):
+    ind_iso_best = fitting_percent(IsoFam, obs_x, p=p_start)[1]
+
+    n = obs_x.shape[0]
+    ind_percent = int(np.ceil(n * p_min / 100))
+    dist_2 = IsoFam.mag_col_trees[ind_iso_best].query(obs_x, sqr_dists=True)[0]
+    sort_dist = np.sort(np.sqrt(dist_2))
+    ks_dist = np.linspace(0, sort_dist[-1], obs_x.shape[0]) - sort_dist
+    ks_dist[:ind_percent] = 0
+    ind_max = np.argmax(ks_dist)
+
+    p_max = 100 * (ind_max / n)
+
+    if verbose:
+        print(f"Fitting with p_max:{p_max:.1f}")
+    d2s, ind_iso_best, iso_best = fitting_percent(IsoFam, obs_x, p_max)
+    return d2s, ind_iso_best, iso_best, p_max
