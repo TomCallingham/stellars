@@ -103,9 +103,8 @@ def lookup_signal(cube, system, c, m, sig):
     return np.where(inside & np.isfinite(c) & np.isfinite(m), val, 0.0)
 
 
-def isochrone_signal(family, system, age_gyr, feh, transform, distmod, sigma_int, sigma_mu, f_bhb=0.05, limit=None):
-    """the signal cube of one isochrone at a stream distance modulus: template truncated at the apparent-magnitude limit (default: the survey limit), smeared"""
-    if limit is None:
-        limit = DECAM_LIMIT if system == "DECam" else GAIA_LIMIT
+def isochrone_signal(family, system, age_gyr, feh, transform, distmod, sigma_int, sigma_mu, f_bhb=0.05):
+    """the signal cube of one isochrone at a stream distance modulus: template truncated at the survey limit, smeared"""
+    limit = DECAM_LIMIT if system == "DECam" else GAIA_LIMIT
     iso_df = family.load_isochrone(isochrone_index(family, age_gyr, feh)).df
     return signal_cube(template_points(iso_df, system, transform, f_bhb, limit - distmod), system, sigma_int, sigma_mu)
