@@ -2,6 +2,7 @@ use pyo3::prelude::*;
 
 mod kernel;
 mod play;
+mod population;
 
 /// A Python module implemented in Rust.
 #[pymodule]
@@ -23,6 +24,11 @@ mod stellars {
     use crate::kernel::CmdKernel;
     #[pymodule_export]
     use crate::kernel::extinction_table;
+    // population.rs: population fits, scores, cross-fits and the A / B / A∪B test on a fixed star set (2026-09-17)
+    #[pymodule_export]
+    use crate::population::PopulationModel;
+    #[pymodule_export]
+    use crate::population::round_like_python;
 
     /// Formats the sum of two numbers as string.
     #[pyfunction]

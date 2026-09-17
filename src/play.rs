@@ -38,7 +38,7 @@ const ISO_COLUMNS: [&str; 8] = ["M/Mo(ini)", "M/Mo(fin)", "G", "G_BP", "G_RP", "
 // ------------------------------------------------------------------------------------------------------------------
 
 /// numpy.linspace(start, stop, num): y_i = i * step + start, last point set to stop.
-fn linspace(start: f64, stop: f64, num: usize) -> Vec<f64> {
+pub(crate) fn linspace(start: f64, stop: f64, num: usize) -> Vec<f64> {
     if num == 0 {
         return vec![];
     }
@@ -52,7 +52,7 @@ fn linspace(start: f64, stop: f64, num: usize) -> Vec<f64> {
 }
 
 /// numpy.interp(x, xp, fp) for increasing xp: clamped outside, linear inside, exact at the right end.
-fn interp(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
+pub(crate) fn interp(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
     let n = xp.len();
     if x.is_nan() {
         return f64::NAN;
@@ -244,14 +244,14 @@ fn resample(p: &Iso, x_grid: &[f64]) -> [Vec<f64>; 8] {
 
 /// One template: atoms (G, BP, RP) of singles, binaries (one block per q) and BHB atoms, with their weights.
 #[derive(Clone)]
-struct Template {
-    feh: f64,
-    age: f64,
-    atoms: Vec<[f64; 3]>,
-    single_w: Vec<f64>,
-    binary_w: Vec<f64>,
-    hb_mask: Vec<bool>,
-    bhb_w: Option<Vec<f64>>,
+pub(crate) struct Template {
+    pub(crate) feh: f64,
+    pub(crate) age: f64,
+    pub(crate) atoms: Vec<[f64; 3]>,
+    pub(crate) single_w: Vec<f64>,
+    pub(crate) binary_w: Vec<f64>,
+    pub(crate) hb_mask: Vec<bool>,
+    pub(crate) bhb_w: Option<Vec<f64>>,
 }
 
 type NativeKey = (i64, usize);
@@ -327,6 +327,39 @@ fn read_family(path: &Path) -> Result<(Vec<f64>, Vec<f64>, Vec<String>), String>
 }
 
 impl IsochroneGrid {
+    /// The grid of `<directory>/<family>_family.parquet` (the Python constructor; also used by `population`).
+    pub(crate) fn open(directory: PathBuf, family: &str, max_cached: usize) -> Result<Self, String> {
+        let (mets_all, ages_all, files_all) = read_family(&directory.join(format!("{family}_family.parquet")))?;
+        let mut mets: Vec<f64> = mets_all.clone();
+        mets.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        mets.dedup();
+        let mut rows: HashMap<i64, (Vec<f64>, Vec<String>)> = HashMap::new();
+        for ((m, a), f) in mets_all.iter().zip(&ages_all).zip(&files_all) {
+            let e = rows.entry(key6(*m)).or_default();
+            e.0.push(*a);
+            e.1.push(f.clone());
+        }
+        let mut ages: Vec<f64> = rows[&key6(mets[0])].0.clone();
+        ages.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        ages.dedup();
+        Ok(IsochroneGrid {
+            dir: directory,
+            mets,
+            rows,
+            ages,
+            native: HashMap::new(),
+            corners: HashMap::new(),
+            interpolated: HashMap::new(),
+            zahb: HashMap::new(),
+            bhb_source: HashMap::new(),
+            templates: HashMap::new(),
+            max_cached,
+            native_reads: 0,
+            template_builds: 0,
+            template_hits: 0,
+        })
+    }
+
     fn native_index(&self, feh: f64, age: f64) -> NativeKey {
         let d: Vec<f64> = self.mets.iter().map(|m| (m - feh).abs()).collect();
         let met = self.mets[argmin(&d)];
@@ -555,7 +588,7 @@ impl IsochroneGrid {
         Ok((merged, total.iter().map(|t| t / sum_total).collect()))
     }
 
-    fn template_at(&mut self, feh: f64, age: f64, n: usize, q_grid: &[f64], f_bhb: f64) -> Result<Template, String> {
+    pub(crate) fn template_at(&mut self, feh: f64, age: f64, n: usize, q_grid: &[f64], f_bhb: f64) -> Result<Template, String> {
         if !(0.0..=1.0).contains(&f_bhb) {
             return Err("f_bhb is a fraction of the horizontal branch and must lie in [0, 1]".into());
         }
@@ -683,35 +716,7 @@ impl IsochroneGrid {
     #[new]
     #[pyo3(signature = (directory, family, max_cached = 20000))]
     fn new(directory: PathBuf, family: String, max_cached: usize) -> PyResult<Self> {
-        let (mets_all, ages_all, files_all) = read_family(&directory.join(format!("{family}_family.parquet"))).map_err(io_err)?;
-        let mut mets: Vec<f64> = mets_all.clone();
-        mets.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        mets.dedup();
-        let mut rows: HashMap<i64, (Vec<f64>, Vec<String>)> = HashMap::new();
-        for ((m, a), f) in mets_all.iter().zip(&ages_all).zip(&files_all) {
-            let e = rows.entry(key6(*m)).or_default();
-            e.0.push(*a);
-            e.1.push(f.clone());
-        }
-        let mut ages: Vec<f64> = rows[&key6(mets[0])].0.clone();
-        ages.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        ages.dedup();
-        Ok(IsochroneGrid {
-            dir: directory,
-            mets,
-            rows,
-            ages,
-            native: HashMap::new(),
-            corners: HashMap::new(),
-            interpolated: HashMap::new(),
-            zahb: HashMap::new(),
-            bhb_source: HashMap::new(),
-            templates: HashMap::new(),
-            max_cached,
-            native_reads: 0,
-            template_builds: 0,
-            template_hits: 0,
-        })
+        Self::open(directory, &family, max_cached).map_err(io_err)
     }
 
     /// The native metallicities and (for the first metallicity) the native ages.
@@ -868,7 +873,7 @@ pub fn draw_marginals<'py>(
     ))
 }
 
-fn expit(z: f64) -> f64 {
+pub(crate) fn expit(z: f64) -> f64 {
     if z >= 0.0 {
         1.0 / (1.0 + (-z).exp())
     } else {
@@ -877,7 +882,7 @@ fn expit(z: f64) -> f64 {
     }
 }
 
-fn logaddexp(x: f64, y: f64) -> f64 {
+pub(crate) fn logaddexp(x: f64, y: f64) -> f64 {
     if x == y {
         return x + std::f64::consts::LN_2;
     }
@@ -886,7 +891,7 @@ fn logaddexp(x: f64, y: f64) -> f64 {
 }
 
 /// The negative log likelihood of `cmdem.fit_point`'s profile at logit field fraction z.
-fn profile_value(a: &[[f64; 2]], t: &[[f64; 2]], z: f64) -> f64 {
+pub(crate) fn profile_value(a: &[[f64; 2]], t: &[[f64; 2]], z: f64) -> f64 {
     let f = expit(z);
     let lp = (-f).ln_1p();
     let lf = f.ln();
@@ -898,7 +903,7 @@ fn profile_value(a: &[[f64; 2]], t: &[[f64; 2]], z: f64) -> f64 {
 }
 
 /// scipy.optimize.minimize_scalar(method="bounded"): Brent's method, ported line by line. Returns (fun, x, nfev).
-fn brent_bounded<F: FnMut(f64) -> f64>(mut func: F, x1: f64, x2: f64, xatol: f64, maxiter: usize) -> (f64, f64, usize) {
+pub(crate) fn brent_bounded<F: FnMut(f64) -> f64>(mut func: F, x1: f64, x2: f64, xatol: f64, maxiter: usize) -> (f64, f64, usize) {
     let sqrt_eps = 2.2e-16f64.sqrt();
     let golden_mean = 0.5 * (3.0 - 5.0f64.sqrt());
     let (mut a, mut b) = (x1, x2);
@@ -1012,13 +1017,13 @@ pub fn profile_field(
 // ------------------------------------------------------------------------------------------------------------------
 
 /// scipy.optimize.minimize(method="Nelder-Mead", initial_simplex=..., xatol, fatol, maxiter), non-adaptive, no bounds.
-fn nelder_mead<F: FnMut(&[f64; 2]) -> PyResult<f64>>(
+pub(crate) fn nelder_mead<E, F: FnMut(&[f64; 2]) -> Result<f64, E>>(
     f: &mut F,
     initial: [[f64; 2]; 3],
     xatol: f64,
     fatol: f64,
     maxiter: usize,
-) -> PyResult<([f64; 2], f64, bool)> {
+) -> Result<([f64; 2], f64, bool), E> {
     let (rho, chi, psi, sigma) = (1.0, 2.0, 0.5, 0.5);
     let mut sim = initial;
     let mut fsim = [0.0; 3];
@@ -1096,18 +1101,21 @@ fn nelder_mead<F: FnMut(&[f64; 2]) -> PyResult<f64>>(
     Ok((sim[0], fsim[0], iterations < maxiter))
 }
 
-/// Minimise `objective(feh, age)` over the box, as `cmdem.fit_point` does, with curvature errors.
-///
-/// A coarse `n_scan` grid seeds Nelder-Mead from its best `n_starts` points; `start` replaces the scan with one local
-/// search. Outside the box the objective is 1e12 (not called). Returns dict(feh, age, nll, success, feh_err, age_err,
-/// n_evaluations).
-#[pyfunction]
-#[pyo3(signature = (objective, feh_bounds, age_bounds, n_scan = (9, 5), n_starts = 3, start = None, xatol = 2e-3,
-                    fatol = 1e-3, maxiter = 400, curvature_steps = (0.05, 0.5)))]
+/// A point fit's result: the optimum, its objective, whether Nelder-Mead converged, curvature errors and the number of
+/// objective evaluations inside the box.
+pub(crate) struct PointFit {
+    pub(crate) x: [f64; 2],
+    pub(crate) nll: f64,
+    pub(crate) success: bool,
+    pub(crate) err: [f64; 2],
+    pub(crate) calls: usize,
+}
+
+/// `cmdem.fit_point`'s search on any objective: the scan (or `start`), Nelder-Mead from the best `n_starts` scan points,
+/// and curvature errors. Outside the box the objective is 1e12 and not called.
 #[allow(clippy::too_many_arguments)]
-pub fn nelder_mead_fit<'py>(
-    py: Python<'py>,
-    objective: Bound<'py, PyAny>,
+pub(crate) fn point_fit_core<E, G: FnMut(f64, f64) -> Result<f64, E>>(
+    mut objective: G,
     feh_bounds: (f64, f64),
     age_bounds: (f64, f64),
     n_scan: (usize, usize),
@@ -1117,14 +1125,14 @@ pub fn nelder_mead_fit<'py>(
     fatol: f64,
     maxiter: usize,
     curvature_steps: (f64, f64),
-) -> PyResult<Bound<'py, PyDict>> {
+) -> Result<PointFit, E> {
     let mut calls = 0usize;
-    let mut f = |x: &[f64; 2]| -> PyResult<f64> {
+    let mut f = |x: &[f64; 2]| -> Result<f64, E> {
         if !(feh_bounds.0 <= x[0] && x[0] <= feh_bounds.1 && age_bounds.0 <= x[1] && x[1] <= age_bounds.1) {
             return Ok(1e12);
         }
         calls += 1;
-        objective.call1((x[0], x[1]))?.extract::<f64>()
+        objective(x[0], x[1])
     };
     let step = [
         (feh_bounds.1 - feh_bounds.0) / (n_scan.0 as f64 - 1.0),
@@ -1166,6 +1174,36 @@ pub fn nelder_mead_fit<'py>(
             err[i] = (1.0 / curvature).sqrt();
         }
     }
+    Ok(PointFit { x, nll, success, err, calls })
+}
+
+/// Minimise `objective(feh, age)` over the box, as `cmdem.fit_point` does, with curvature errors.
+///
+/// A coarse `n_scan` grid seeds Nelder-Mead from its best `n_starts` points; `start` replaces the scan with one local
+/// search. Outside the box the objective is 1e12 (not called). Returns dict(feh, age, nll, success, feh_err, age_err,
+/// n_evaluations).
+#[pyfunction]
+#[pyo3(signature = (objective, feh_bounds, age_bounds, n_scan = (9, 5), n_starts = 3, start = None, xatol = 2e-3,
+                    fatol = 1e-3, maxiter = 400, curvature_steps = (0.05, 0.5)))]
+#[allow(clippy::too_many_arguments)]
+pub fn nelder_mead_fit<'py>(
+    py: Python<'py>,
+    objective: Bound<'py, PyAny>,
+    feh_bounds: (f64, f64),
+    age_bounds: (f64, f64),
+    n_scan: (usize, usize),
+    n_starts: usize,
+    start: Option<(f64, f64)>,
+    xatol: f64,
+    fatol: f64,
+    maxiter: usize,
+    curvature_steps: (f64, f64),
+) -> PyResult<Bound<'py, PyDict>> {
+    let fit = point_fit_core(
+        |a: f64, b: f64| -> PyResult<f64> { objective.call1((a, b))?.extract::<f64>() },
+        feh_bounds, age_bounds, n_scan, n_starts, start, xatol, fatol, maxiter, curvature_steps,
+    )?;
+    let (x, nll, success, err, calls) = (fit.x, fit.nll, fit.success, fit.err, fit.calls);
     let d = PyDict::new(py);
     d.set_item("feh", x[0])?;
     d.set_item("age", x[1])?;

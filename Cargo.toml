@@ -17,6 +17,8 @@ arrow-array = "60.0.0"
 arrow-schema = "60.0.0"
 # kernel.rs: per-star parallelism
 rayon = "1.11"
+# population.rs: erfc for the σ = 0 test
+libm = "0.2"
 
 [profile.release]
 lto = "thin"
