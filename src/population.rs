@@ -315,7 +315,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 
 /// Unconstrained L-BFGS (memory 10) with a strong-Wolfe line search (c1 = 1e-3, c2 = 0.9, as scipy's L-BFGS-B), stopped
 /// as scipy stops it: gradient ∞-norm ≤ gtol, or a relative reduction ≤ ftol, or maxiter iterations.
-fn lbfgs<F: Fn(&[f64]) -> (f64, Vec<f64>)>(fg: F, x0: Vec<f64>, maxiter: usize, ftol: f64, gtol: f64) -> Lbfgs {
+fn lbfgs<F: Fn(&[f64]) -> (f64, Vec<f64>)>(fg: &F, x0: Vec<f64>, maxiter: usize, ftol: f64, gtol: f64) -> Lbfgs {
     let m = 10;
     let mut x = x0;
     let (mut f, mut g) = fg(&x);
@@ -517,10 +517,49 @@ fn fit_mixture_weights(a: &[Vec<f64>], t: &[Vec<f64>], maxiter: usize) -> (Vec<f
         let grad: Vec<f64> = (0..m).map(|j| -(g[j] - log_pi[j].exp() * total)).collect();
         (-np_sum(&values), grad)
     };
-    // stopped tighter than scipy's L-BFGS-B defaults (ftol 2.2e-9, gtol 1e-5), so the optimum is at least as good
-    let r = lbfgs(fg, vec![0.0; m], maxiter, 1e-13, 1e-8);
+    // stopped tighter than scipy's L-BFGS-B defaults (ftol 2.2e-9, gtol 1e-5)
+    let mut r = lbfgs(&fg, vec![0.0; m], maxiter, 1e-13, 1e-8);
+    let mut iterations = r.iterations;
+    // The softmax parametrisation leaves a weight that has shrunk towards zero with no gradient, so a search can stop
+    // where a node would still raise the likelihood (2026-09-17: candidate 116, 0.05 nats below scipy). On the simplex
+    // the optimum has ∂ℓ/∂π_j = Σ_s [A_sj / Σ π A − T_sj / Σ π T] ≤ 0 for every j (their π-weighted sum is zero); a node
+    // above that gets 1 % of the weight and the search restarts, kept only if the likelihood rises.
+    for _ in 0..50 {
+        let lz = lse(&r.x, true);
+        let log_pi: Vec<f64> = r.x.iter().map(|v| v - lz).collect();
+        let derivative: Vec<f64> = (0..m)
+            .map(|j| {
+                a.iter()
+                    .zip(t)
+                    .map(|(ar, tr)| {
+                        let va: Vec<f64> = ar.iter().zip(&log_pi).map(|(x, p)| x + p).collect();
+                        let vt: Vec<f64> = tr.iter().zip(&log_pi).map(|(x, p)| x + p).collect();
+                        (ar[j] - lse(&va, true)).exp() - (tr[j] - lse(&vt, true)).exp()
+                    })
+                    .sum::<f64>()
+            })
+            .collect();
+        let (j, worst) = derivative.iter().enumerate().fold((0, f64::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b });
+        if worst <= 1e-6 * a.len() as f64 {
+            break;
+        }
+        let pi: Vec<f64> = log_pi.iter().map(|v| v.exp()).collect();
+        let eps = 0.01;
+        let start: Vec<f64> = pi
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ((1.0 - eps) * p + if i == j { eps } else { 0.0 }).max(1e-300).ln())
+            .collect();
+        let trial = lbfgs(&fg, start, maxiter, 1e-13, 1e-8);
+        iterations += trial.iterations;
+        if trial.f < r.f - 1e-12 {
+            r = trial;
+        } else {
+            break;
+        }
+    }
     let lz = lse(&r.x, true);
-    (r.x.iter().map(|v| v - lz).collect(), -r.f, r.success, r.iterations)
+    (r.x.iter().map(|v| v - lz).collect(), -r.f, r.success, iterations)
 }
 
 // ------------------------------------------------------------------------------------------------------------------
