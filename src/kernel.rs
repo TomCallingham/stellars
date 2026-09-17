@@ -70,16 +70,27 @@ pub fn extinction_table<'py>(
     if p.ncols() != 3 || p.nrows() != c.len() {
         return Err(PyValueError::new_err("powers must be (n_term, 3) and coeffs (n_term,)"));
     }
-    let terms: Vec<([f64; 3], f64)> = (0..c.len())
-        .map(|j| ([p[[j, 0]] as f64, p[[j, 1]] as f64, p[[j, 2]] as f64], c[j]))
-        .collect();
+    let mut terms: Vec<([usize; 3], f64)> = Vec::with_capacity(c.len());
+    for j in 0..c.len() {
+        let pw = [p[[j, 0]], p[[j, 1]], p[[j, 2]]];
+        if pw.iter().any(|&q| q < 0) {
+            return Err(PyValueError::new_err("polynomial powers must be non-negative"));
+        }
+        terms.push(([pw[0] as usize, pw[1] as usize, pw[2] as usize], c[j]));
+    }
+    // 2026-09-17 (profile: 2 ms a call, 3 powf per term per atom and grid point): each power is taken once, with the
+    // same powf, and the product keeps its order, so the table is bit-identical to the direct sum.
+    let max_power = terms.iter().flat_map(|(pw, _)| pw.iter().copied()).max().unwrap_or(0);
+    let powers_of = |x: f64| -> Vec<f64> { (0..=max_power).map(|q| x.powf(q as f64)).collect() };
+    let a_pow: Vec<Vec<f64>> = g.iter().map(|&a0| powers_of(a0.max(0.01))).collect();
+    let r_pow = powers_of(r0);
     let mut out = vec![0.0; t.len() * g.len()];
     out.par_chunks_mut(g.len()).zip(t.par_iter()).for_each(|(row, &tn)| {
-        for (gi, &a0) in g.iter().enumerate() {
-            let a = a0.max(0.01);
+        let t_pow = powers_of(tn);
+        for (gi, ap) in a_pow.iter().enumerate() {
             let mut total = 0.0;
             for (pw, coef) in &terms {
-                total += coef * a.powf(pw[0]) * r0.powf(pw[1]) * tn.powf(pw[2]);
+                total += coef * ap[pw[0]] * r_pow[pw[1]] * t_pow[pw[2]];
             }
             row[gi] = total;
         }
@@ -258,11 +269,11 @@ impl CmdKernel {
         if stars.iter().any(|&s| s >= self.n_star) {
             return Err(PyValueError::new_err("row out of range"));
         }
-        let ln_wt: Vec<f64> = wt.iter().map(|&w| if w > 0.0 { w.ln() } else { f64::NEG_INFINITY }).collect();
+        let atoms = Atoms::new(&at, wt, kg, kr, n_grid, self.apparent_gr);
         let mut out = vec![0.0f64; stars.len() * 4];
         py.detach(|| {
             out.par_chunks_mut(4).zip(stars.par_iter()).for_each(|(o, &s)| {
-                let r = self.star(s, &at, wt, &ln_wt, grid, kg, kr);
+                let r = self.star(s, &atoms, grid);
                 o.copy_from_slice(&r);
             });
         });
@@ -279,13 +290,53 @@ impl CmdKernel {
     }
 }
 
+/// The template's atoms with positive weight, as columns, with the per-atom constants of the star loop and their
+/// extinction-table rows gathered contiguously (2026-09-17: the star loop is ~90% of a large candidate's analysis).
+struct Atoms {
+    ag: Vec<f64>,
+    colour: Vec<f64>,
+    colour_model: Vec<f64>,
+    wt: Vec<f64>,
+    ln_wt: Vec<f64>,
+    kg: Vec<f64>,
+    kr: Vec<f64>,
+}
+
+impl Atoms {
+    fn new(at: &[[f64; 3]], wt: &[f64], kg: &[f64], kr: &[f64], n_grid: usize, apparent_gr: bool) -> Self {
+        let used: Vec<usize> = (0..at.len()).filter(|&a| wt[a] > 0.0).collect();
+        let mut atoms = Atoms {
+            ag: Vec::with_capacity(used.len()),
+            colour: Vec::with_capacity(used.len()),
+            colour_model: Vec::with_capacity(used.len()),
+            wt: Vec::with_capacity(used.len()),
+            ln_wt: Vec::with_capacity(used.len()),
+            kg: Vec::with_capacity(used.len() * n_grid),
+            kr: Vec::with_capacity(used.len() * n_grid),
+        };
+        for &a in &used {
+            let [ag, abp, arp] = at[a];
+            atoms.ag.push(ag);
+            atoms.colour.push(ag - arp);
+            atoms.colour_model.push(if apparent_gr { ag - arp } else { abp - arp });
+            atoms.wt.push(wt[a]);
+            atoms.ln_wt.push(wt[a].ln());
+            atoms.kg.extend_from_slice(&kg[a * n_grid..(a + 1) * n_grid]);
+            atoms.kr.extend_from_slice(&kr[a * n_grid..(a + 1) * n_grid]);
+        }
+        atoms
+    }
+
+    fn len(&self) -> usize {
+        self.ag.len()
+    }
+}
+
 impl CmdKernel {
     /// One star: [LSE_k(logA_pop + w), LSE_k(logA_field + w), LSE_k(logT + w), LSE_k(logT + w)].
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn star(&self, s: usize, at: &[[f64; 3]], wt: &[f64], ln_wt: &[f64], grid: &[f64], kg: &[f64], kr: &[f64])
-            -> [f64; 4] {
-        let n_atom = at.len();
+    fn star(&self, s: usize, atoms: &Atoms, grid: &[f64]) -> [f64; 4] {
+        let n_atom = atoms.len();
         let n_grid = grid.len();
         let (sig_c, sig_m) = (self.sig_c, self.sig_m);
         let (vc, cm, vm) = match &self.cov {
@@ -293,6 +344,9 @@ impl CmdKernel {
             None => (sig_c * sig_c, 0.0, sig_m * sig_m),
         };
         let det = vc * vm - cm * cm;
+        // reciprocals replace the per-atom divisions (2026-09-17; results change at the 1e-16 level)
+        let inv_det = 1.0 / det;
+        let (inv_dg, inv_dc, inv_sig_dg) = (1.0 / self.dg, 1.0 / self.dc, 1.0 / self.sig_dg);
         let ln_norm = if self.cov.is_some() {
             (2.0 * std::f64::consts::PI).ln() + 0.5 * det.ln()
         } else {
@@ -310,28 +364,29 @@ impl CmdKernel {
             let gi = grid.partition_point(|&v| v <= x).saturating_sub(1).min(n_grid - 2);
             let gf = (x - grid[gi]) / (grid[gi + 1] - grid[gi]);
             let plx_uas = 1e6 / (d * 1e3);
+            // plx / σ(G) > snr_min, as σ(G) < plx / snr_min
+            let sigma_max = plx_uas / self.snr_min;
             let col_s = self.obs[2 * i];
             let mag_s = self.obs[2 * i + 1];
             let mut acc = LogSum::new();
             let mut tot = 0.0f64;
+            let (ag_all, kg, kr) = (&atoms.ag, &atoms.kg, &atoms.kr);
             for a in 0..n_atom {
-                if wt[a] <= 0.0 {
-                    continue;
-                }
-                let [ag, _abp, arp] = at[a];
-                let a_g = (kg[a * n_grid + gi] * (1.0 - gf) + kg[a * n_grid + gi + 1] * gf) * a0;
-                let a_rp = (kr[a * n_grid + gi] * (1.0 - gf) + kr[a * n_grid + gi + 1] * gf) * a0;
+                let ag = ag_all[a];
+                let row = a * n_grid;
+                let a_g = (kg[row + gi] * (1.0 - gf) + kg[row + gi + 1] * gf) * a0;
+                let a_rp = (kr[row + gi] * (1.0 - gf) + kr[row + gi + 1] * gf) * a0;
                 let g_app = ag + mu + a_g;
-                let c_app = (ag - arp) + (a_g - a_rp);
-                let tpos = ((g_app.clamp(3.0, 21.0) - self.sig_g0) / self.sig_dg).clamp(0.0, (n_sig - 1) as f64 - 1e-9);
+                let c_app = atoms.colour[a] + (a_g - a_rp);
+                let tpos = ((g_app.clamp(3.0, 21.0) - self.sig_g0) * inv_sig_dg).clamp(0.0, (n_sig - 1) as f64 - 1e-9);
                 let i0 = tpos as usize;
                 let fr = tpos - i0 as f64;
                 let sigma = self.sig_tab[i0] * (1.0 - fr) + self.sig_tab[i0 + 1] * fr;
-                if plx_uas / sigma <= self.snr_min {
+                if sigma >= sigma_max {
                     continue;
                 }
-                let ig = ((g_app - self.g0) / self.dg).round();
-                let ic = ((c_app - self.c0) / self.dc).round();
+                let ig = ((g_app - self.g0) * inv_dg).round();
+                let ic = ((c_app - self.c0) * inv_dc).round();
                 if ig < 0.0 || ig >= self.n_g as f64 || ic < 0.0 || ic >= self.n_c as f64 {
                     continue;
                 }
@@ -340,22 +395,23 @@ impl CmdKernel {
                 if p <= 0.0 {
                     continue;
                 }
-                let w = p * wt[a];
+                let w = p * atoms.wt[a];
                 if w <= 0.0 {
                     continue;
                 }
                 tot += w;
-                // ln w = ln p + ln wt, from tables; a term more than e^-50 below the running maximum is not added
-                let ln_w = self.ln_sf[cell] + ln_wt[a];
+                // ln w = ln p + ln wt, from tables
+                let ln_w = self.ln_sf[cell] + atoms.ln_wt[a];
                 let (c1, m1) = if self.apparent_gr {
-                    (ag - arp + a_g - a_rp, ag + a_g)
+                    (atoms.colour_model[a] + a_g - a_rp, ag + a_g)
                 } else {
-                    (at[a][1] - at[a][2], ag)
+                    (atoms.colour_model[a], ag)
                 };
                 let dcol = col_s - c1;
                 let dmag = mag_s - m1;
-                let q = (vm * dcol * dcol - cm * (dcol * dmag + dmag * dcol) + vc * dmag * dmag) / det;
+                let q = (vm * dcol * dcol - cm * (dcol * dmag + dmag * dcol) + vc * dmag * dmag) * inv_det;
                 let term = ln_w - 0.5 * q;
+                // a term more than e^-50 below the running maximum is not added
                 if term > acc.max - SKIP_BELOW_MAX {
                     acc.push(term);
                 }
