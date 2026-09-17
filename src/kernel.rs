@@ -352,6 +352,10 @@ impl CmdKernel {
 /// The template's atoms with positive weight, as columns, with the per-atom constants of the star loop and their
 /// extinction-table rows gathered contiguously (2026-09-17: the star loop is ~90% of a large candidate's analysis).
 pub(crate) struct Atoms {
+    // every column is padded to a multiple of four with inert atoms (zero weight, far outside the selection table), so
+    // the vectorised loop reads them directly and no star copies anything
+    n: usize,
+    n_pad: usize,
     ag: Vec<f64>,
     colour: Vec<f64>,
     colour_model: Vec<f64>,
@@ -365,7 +369,10 @@ pub(crate) struct Atoms {
 impl Atoms {
     pub(crate) fn new(at: &[[f64; 3]], wt: &[f64], kg: &[f64], kr: &[f64], n_grid: usize, apparent_gr: bool) -> Self {
         let used: Vec<usize> = (0..at.len()).filter(|&a| wt[a] > 0.0).collect();
+        let n_pad = used.len().div_ceil(4) * 4;
         let mut atoms = Atoms {
+            n: used.len(),
+            n_pad,
             ag: Vec::with_capacity(used.len()),
             colour: Vec::with_capacity(used.len()),
             colour_model: Vec::with_capacity(used.len()),
@@ -376,7 +383,9 @@ impl Atoms {
         };
         for g in 0..n_grid {
             atoms.kg.extend(used.iter().map(|&a| kg[a * n_grid + g]));
+            atoms.kg.resize(atoms.kg.len() + n_pad - used.len(), 0.0);
             atoms.kr.extend(used.iter().map(|&a| kr[a * n_grid + g]));
+            atoms.kr.resize(atoms.kr.len() + n_pad - used.len(), 0.0);
         }
         for &a in &used {
             let [ag, abp, arp] = at[a];
@@ -386,11 +395,17 @@ impl Atoms {
             atoms.wt.push(wt[a]);
             atoms.ln_wt.push(wt[a].ln());
         }
+        // the padding: no weight, and an absolute magnitude that never lands in the selection table
+        atoms.ag.resize(n_pad, 1e9);
+        atoms.colour.resize(n_pad, 0.0);
+        atoms.colour_model.resize(n_pad, 0.0);
+        atoms.wt.resize(n_pad, 0.0);
+        atoms.ln_wt.resize(n_pad, f64::NEG_INFINITY);
         atoms
     }
 
     fn len(&self) -> usize {
-        self.ag.len()
+        self.n
     }
 }
 
@@ -500,8 +515,9 @@ impl CmdKernel {
             let mag_s = self.obs[2 * i + 1];
             let mut acc = LogSum::new();
             let mut tot = 0.0f64;
-            let (kg0, kg1) = (&atoms.kg[gi * n_atom..(gi + 1) * n_atom], &atoms.kg[(gi + 1) * n_atom..(gi + 2) * n_atom]);
-            let (kr0, kr1) = (&atoms.kr[gi * n_atom..(gi + 1) * n_atom], &atoms.kr[(gi + 1) * n_atom..(gi + 2) * n_atom]);
+            let p = atoms.n_pad;
+            let (kg0, kg1) = (&atoms.kg[gi * p..(gi + 1) * p], &atoms.kg[(gi + 1) * p..(gi + 2) * p]);
+            let (kr0, kr1) = (&atoms.kr[gi * p..(gi + 1) * p], &atoms.kr[(gi + 1) * p..(gi + 2) * p]);
             let w0 = 1.0 - gf;
             for a in 0..n_atom {
                 let a_g = (kg0[a] * w0 + kg1[a] * gf) * a0;
@@ -582,9 +598,9 @@ impl CmdKernel {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn star_draws_fast<F: FnMut(usize, f64, f64)>(&self, s: usize, atoms: &Atoms, grid: &[f64], mut emit: F) {
+    unsafe fn star_draws_fast<'a, F: FnMut(usize, f64, f64)>(&self, s: usize, atoms: &'a Atoms, grid: &[f64], mut emit: F) {
         use std::arch::x86_64::*;
-        let n_atom = atoms.len();
+        let _ = atoms.len();
         let n_grid = grid.len();
         let (sig_c, sig_m) = (self.sig_c, self.sig_m);
         let (vc, cm, vm) = match &self.cov {
@@ -606,21 +622,10 @@ impl CmdKernel {
         let apparent = self.apparent_gr;
         let sfp: &[f64] = &self.sf_p;
         let sfl: &[f64] = &self.sf_ln;
-        // padded to a multiple of four with atoms of zero weight far outside the table
-        let n4 = n_atom.div_ceil(4) * 4;
-        let pad = |v: &[f64], fill: f64| -> Vec<f64> {
-            let mut out = v[..n_atom].to_vec();
-            out.resize(n4, fill);
-            out
-        };
-        let ag_all = pad(&atoms.ag, 1e9);
-        let colour = pad(&atoms.colour, 0.0);
-        let colour_model = pad(&atoms.colour_model, 0.0);
-        let wt = pad(&atoms.wt, 0.0);
-        let ln_wt = pad(&atoms.ln_wt, f64::NEG_INFINITY);
-        let columns = |table: &[f64], g: usize| -> Vec<f64> { pad(&table[g * n_atom..(g + 1) * n_atom], 0.0) };
-        let kg: Vec<Vec<f64>> = (0..n_grid).map(|g| columns(&atoms.kg, g)).collect();
-        let kr: Vec<Vec<f64>> = (0..n_grid).map(|g| columns(&atoms.kr, g)).collect();
+        let n4 = atoms.n_pad;
+        let (ag_all, colour, colour_model) = (&atoms.ag[..], &atoms.colour[..], &atoms.colour_model[..]);
+        let (wt, ln_wt) = (&atoms.wt[..], &atoms.ln_wt[..]);
+        let column = |table: &'a [f64], g: usize| -> &'a [f64] { &table[g * n4..(g + 1) * n4] };
         let mut ext_g = vec![0.0f64; n4];
         let mut ext_rp = vec![0.0f64; n4];
         let mut app_g = vec![0.0f64; n4];
@@ -658,7 +663,8 @@ impl CmdKernel {
             let (g_pass, g_fail) = self.snr_thresholds(sigma_max);
             let col_s = self.obs[2 * i];
             let mag_s = self.obs[2 * i + 1];
-            let (kg0, kg1, kr0, kr1) = (&kg[gi], &kg[gi + 1], &kr[gi], &kr[gi + 1]);
+            let (kg0, kg1) = (column(&atoms.kg, gi), column(&atoms.kg, gi + 1));
+            let (kr0, kr1) = (column(&atoms.kr, gi), column(&atoms.kr, gi + 1));
             let w0_v = _mm256_set1_pd(1.0 - gf);
             let gf_v = _mm256_set1_pd(gf);
             let a0_v = _mm256_set1_pd(a0);
