@@ -137,6 +137,12 @@ pub struct CmdKernel {
     pub(crate) ln_sf: Vec<f64>,
     // (p, ln p) side by side for the star loop
     pub(crate) sf_pair: Vec<[f64; 2]>,
+    // the same, as separate columns for the vectorised loop
+    pub(crate) sf_p: Vec<f64>,
+    pub(crate) sf_ln: Vec<f64>,
+    // the vectorised star loop (AVX2; equal to the exact loop to rounding: sum order, round-half ties, and log A terms
+    // bounded more than e^-50 below the maximum left out)
+    pub(crate) fast: bool,
     // the parallax-error table is non-decreasing, so the SNR cut can be decided from G away from its boundary
     pub(crate) sig_monotone: bool,
     pub(crate) n_g: usize,
@@ -237,6 +243,8 @@ impl CmdKernel {
         let sf = compact;
         let ln_sf: Vec<f64> = sf.iter().map(|&p| if p > 0.0 { (p as f64).ln() } else { f64::NEG_INFINITY }).collect();
         let sf_pair: Vec<[f64; 2]> = sf.iter().zip(&ln_sf).map(|(&p, &l)| [p as f64, l]).collect();
+        let sf_p: Vec<f64> = sf.iter().map(|&p| p as f64).collect();
+        let sf_ln = ln_sf.clone();
         let sig_tab: Vec<f64> = sig_tab.as_slice()?.to_vec();
         let sig_monotone = sig_tab.windows(2).all(|w| w[1] >= w[0]) && sig_tab.iter().all(|v| v.is_finite() && *v > 0.0);
         Ok(CmdKernel {
@@ -244,6 +252,9 @@ impl CmdKernel {
             ln_sf,
             sf_pair,
             sig_monotone,
+            sf_p,
+            sf_ln,
+            fast: false,
             n_g,
             n_c,
             g0,
@@ -267,6 +278,20 @@ impl CmdKernel {
             snr_min,
             apparent_gr,
         })
+    }
+
+    /// Use the vectorised star loop (needs AVX2; results equal the exact loop to rounding).
+    fn set_fast(&mut self, on: bool) -> PyResult<()> {
+        if on && !fast_available() {
+            return Err(PyValueError::new_err("the fast star loop needs AVX2"));
+        }
+        self.fast = on;
+        Ok(())
+    }
+
+    #[getter]
+    fn fast(&self) -> bool {
+        self.fast
     }
 
     #[getter]
@@ -430,6 +455,12 @@ impl CmdKernel {
     /// The per-draw (log A, log T) of one star, handed to `emit(draw, log_a, log_t)` in draw order.
     #[inline(always)]
     fn star_draws<F: FnMut(usize, f64, f64)>(&self, s: usize, atoms: &Atoms, grid: &[f64], mut emit: F) {
+        #[cfg(target_arch = "x86_64")]
+        if self.fast {
+            // SAFETY: `fast` is only set when AVX2 is available (set_fast / PopulationModel check it)
+            unsafe { self.star_draws_fast(s, atoms, grid, emit) };
+            return;
+        }
         let n_atom = atoms.len();
         let n_grid = grid.len();
         let (sig_c, sig_m) = (self.sig_c, self.sig_m);
@@ -527,6 +558,240 @@ impl CmdKernel {
             }
             let log_t = if tot > 0.0 { tot.ln() } else { -700.0 };
             emit(k, acc.value() - ln_norm, log_t);
+        }
+    }
+}
+
+/// Whether this CPU runs the vectorised star loop.
+pub(crate) fn fast_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+impl CmdKernel {
+    /// `star_draws` written branch-free for AVX2 (2026-09-17, Tom: "1e-4 per star is fine"). Pass 2 computes every atom's
+    /// selection cell, detection weight and an upper bound on its log A term without branches; atoms that the parallax
+    /// cut may reject are settled afterwards by the exact test; log A then sums, in atom order, only the atoms whose bound
+    /// is within e^-50 of a term already known (a floor under the maximum).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe fn star_draws_fast<F: FnMut(usize, f64, f64)>(&self, s: usize, atoms: &Atoms, grid: &[f64], mut emit: F) {
+        use std::arch::x86_64::*;
+        let n_atom = atoms.len();
+        let n_grid = grid.len();
+        let (sig_c, sig_m) = (self.sig_c, self.sig_m);
+        let (vc, cm, vm) = match &self.cov {
+            Some(c) => (c[3 * s] + sig_c * sig_c, c[3 * s + 1], c[3 * s + 2] + sig_m * sig_m),
+            None => (sig_c * sig_c, 0.0, sig_m * sig_m),
+        };
+        let det = vc * vm - cm * cm;
+        let inv_det = 1.0 / det;
+        let (inv_dg, inv_dc, inv_sig_dg) = (1.0 / self.dg, 1.0 / self.dc, 1.0 / self.sig_dg);
+        let ln_norm = if self.cov.is_some() {
+            (2.0 * std::f64::consts::PI).ln() + 0.5 * det.ln()
+        } else {
+            (2.0 * std::f64::consts::PI * sig_c * sig_m).ln()
+        };
+        let base = self.pix[s] as usize * self.n_g * self.n_c;
+        let n_sig = self.sig_tab.len();
+        let (ng, nc) = (self.n_g as f64, self.n_c as f64);
+        let n_c = self.n_c;
+        let apparent = self.apparent_gr;
+        let sfp: &[f64] = &self.sf_p;
+        let sfl: &[f64] = &self.sf_ln;
+        // padded to a multiple of four with atoms of zero weight far outside the table
+        let n4 = n_atom.div_ceil(4) * 4;
+        let pad = |v: &[f64], fill: f64| -> Vec<f64> {
+            let mut out = v[..n_atom].to_vec();
+            out.resize(n4, fill);
+            out
+        };
+        let ag_all = pad(&atoms.ag, 1e9);
+        let colour = pad(&atoms.colour, 0.0);
+        let colour_model = pad(&atoms.colour_model, 0.0);
+        let wt = pad(&atoms.wt, 0.0);
+        let ln_wt = pad(&atoms.ln_wt, f64::NEG_INFINITY);
+        let columns = |table: &[f64], g: usize| -> Vec<f64> { pad(&table[g * n_atom..(g + 1) * n_atom], 0.0) };
+        let kg: Vec<Vec<f64>> = (0..n_grid).map(|g| columns(&atoms.kg, g)).collect();
+        let kr: Vec<Vec<f64>> = (0..n_grid).map(|g| columns(&atoms.kr, g)).collect();
+        let mut ext_g = vec![0.0f64; n4];
+        let mut ext_rp = vec![0.0f64; n4];
+        let mut app_g = vec![0.0f64; n4];
+        let mut weight = vec![0.0f64; n4];
+        let mut term = vec![0.0f64; n4];
+        let mut uncertain = vec![0u8; n4 / 4];
+
+        // SAFETY (whole block): AVX2 is enabled; every load/store is at a multiple of four below n4 = len of the padded
+        // buffers; gather indices are base (masked) or base + xg·n_c + xc inside the compact table
+        let g0v = _mm256_set1_pd(self.g0);
+        let c0v = _mm256_set1_pd(self.c0);
+        let inv_dg_v = _mm256_set1_pd(inv_dg);
+        let inv_dc_v = _mm256_set1_pd(inv_dc);
+        let ng_v = _mm256_set1_pd(ng);
+        let nc_v = _mm256_set1_pd(nc);
+        let zero = _mm256_setzero_pd();
+        let base_v = _mm256_set1_epi64x(base as i64);
+        let n_c_v = _mm256_set1_epi64x(n_c as i64);
+        let neg_inf_v = _mm256_set1_pd(f64::NEG_INFINITY);
+        let half_v = _mm256_set1_pd(0.5);
+        let vm_v = _mm256_set1_pd(vm);
+        let vc_v = _mm256_set1_pd(vc);
+        let cm_v = _mm256_set1_pd(cm);
+        let inv_det_v = _mm256_set1_pd(inv_det);
+        for k in 0..self.n_draw {
+            let i = s * self.n_draw + k;
+            let d = self.dist[i].max(1e-6);
+            let mu = 5.0 * (d * 100.0).log10();
+            let a0 = 3.1 * self.ebv[i];
+            let x = a0.clamp(grid[0], grid[n_grid - 1]);
+            let gi = grid.partition_point(|&v| v <= x).saturating_sub(1).min(n_grid - 2);
+            let gf = (x - grid[gi]) / (grid[gi + 1] - grid[gi]);
+            let plx_uas = 1e6 / (d * 1e3);
+            let sigma_max = plx_uas / self.snr_min;
+            let (g_pass, g_fail) = self.snr_thresholds(sigma_max);
+            let col_s = self.obs[2 * i];
+            let mag_s = self.obs[2 * i + 1];
+            let (kg0, kg1, kr0, kr1) = (&kg[gi], &kg[gi + 1], &kr[gi], &kr[gi + 1]);
+            let w0_v = _mm256_set1_pd(1.0 - gf);
+            let gf_v = _mm256_set1_pd(gf);
+            let a0_v = _mm256_set1_pd(a0);
+            let mu_v = _mm256_set1_pd(mu);
+            let g_pass_v = _mm256_set1_pd(g_pass);
+            let g_fail_v = _mm256_set1_pd(g_fail);
+            let col_v = _mm256_set1_pd(col_s);
+            let mag_v = _mm256_set1_pd(mag_s);
+            let mut max_v = neg_inf_v;
+            let mut tot_v = zero;
+            let mut a = 0;
+            while a < n4 {
+                let load = |v: &[f64]| _mm256_loadu_pd(v.as_ptr().add(a));
+                // extinction and apparent (G, G − RP)
+                let a_g = _mm256_mul_pd(_mm256_add_pd(_mm256_mul_pd(load(kg0), w0_v), _mm256_mul_pd(load(kg1), gf_v)), a0_v);
+                let a_rp = _mm256_mul_pd(_mm256_add_pd(_mm256_mul_pd(load(kr0), w0_v), _mm256_mul_pd(load(kr1), gf_v)), a0_v);
+                let ag = load(&ag_all);
+                let g = _mm256_add_pd(_mm256_add_pd(ag, mu_v), a_g);
+                let c = _mm256_add_pd(load(&colour), _mm256_sub_pd(a_g, a_rp));
+                // selection cell
+                let xg = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_pd(_mm256_sub_pd(g, g0v), inv_dg_v));
+                let xc = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_pd(_mm256_sub_pd(c, c0v), inv_dc_v));
+                let inside = _mm256_and_pd(
+                    _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(xg, zero), _mm256_cmp_pd::<_CMP_LT_OQ>(xg, ng_v)),
+                    _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(xc, zero), _mm256_cmp_pd::<_CMP_LT_OQ>(xc, nc_v)),
+                );
+                let sure = _mm256_and_pd(inside, _mm256_cmp_pd::<_CMP_LT_OQ>(g, g_pass_v));
+                let unsure = _mm256_and_pd(
+                    inside,
+                    _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(g, g_pass_v), _mm256_cmp_pd::<_CMP_LE_OQ>(g, g_fail_v)),
+                );
+                let xg_i = _mm256_cvtepi32_epi64(_mm256_cvttpd_epi32(_mm256_and_pd(xg, sure)));
+                let xc_i = _mm256_cvtepi32_epi64(_mm256_cvttpd_epi32(_mm256_and_pd(xc, sure)));
+                let cell = _mm256_add_epi64(_mm256_add_epi64(base_v, _mm256_mul_epu32(xg_i, n_c_v)), xc_i);
+                let p = _mm256_i64gather_pd::<8>(sfp.as_ptr(), cell);
+                let lp = _mm256_i64gather_pd::<8>(sfl.as_ptr(), cell);
+                let ok = _mm256_and_pd(sure, _mm256_cmp_pd::<_CMP_GT_OQ>(p, zero));
+                // log A term: ln p + ln wt − ½ q
+                let (c1, m1) = if apparent {
+                    (_mm256_sub_pd(_mm256_add_pd(load(&colour_model), a_g), a_rp), _mm256_add_pd(ag, a_g))
+                } else {
+                    (load(&colour_model), ag)
+                };
+                let dcol = _mm256_sub_pd(col_v, c1);
+                let dmag = _mm256_sub_pd(mag_v, m1);
+                let cross = _mm256_add_pd(_mm256_mul_pd(dcol, dmag), _mm256_mul_pd(dmag, dcol));
+                let q = _mm256_mul_pd(
+                    _mm256_add_pd(
+                        _mm256_sub_pd(_mm256_mul_pd(_mm256_mul_pd(vm_v, dcol), dcol), _mm256_mul_pd(cm_v, cross)),
+                        _mm256_mul_pd(_mm256_mul_pd(vc_v, dmag), dmag),
+                    ),
+                    inv_det_v,
+                );
+                let t = _mm256_blendv_pd(neg_inf_v, _mm256_sub_pd(_mm256_add_pd(lp, load(&ln_wt)), _mm256_mul_pd(half_v, q)), ok);
+                let w = _mm256_and_pd(ok, _mm256_mul_pd(p, load(&wt)));
+                max_v = _mm256_max_pd(max_v, t);
+                tot_v = _mm256_add_pd(tot_v, w);
+                _mm256_storeu_pd(term.as_mut_ptr().add(a), t);
+                _mm256_storeu_pd(weight.as_mut_ptr().add(a), w);
+                _mm256_storeu_pd(ext_g.as_mut_ptr().add(a), a_g);
+                _mm256_storeu_pd(ext_rp.as_mut_ptr().add(a), a_rp);
+                _mm256_storeu_pd(app_g.as_mut_ptr().add(a), g);
+                *uncertain.get_unchecked_mut(a / 4) = _mm256_movemask_pd(unsure) as u8;
+                a += 4;
+            }
+            let mut lanes = [0.0f64; 4];
+            _mm256_storeu_pd(lanes.as_mut_ptr(), tot_v);
+            let mut tot = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+            let mut maxes = [0.0f64; 4];
+            _mm256_storeu_pd(maxes.as_mut_ptr(), max_v);
+            let mut best = maxes.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            // the atoms the parallax cut may reject, decided exactly
+            for (chunk, &bits) in uncertain.iter().enumerate() {
+                if bits == 0 {
+                    continue;
+                }
+                for j in 0..4 {
+                    if bits & (1 << j) == 0 {
+                        continue;
+                    }
+                    let a = 4 * chunk + j;
+                    let g = app_g[a];
+                    let tpos = ((g.clamp(3.0, 21.0) - self.sig_g0) * inv_sig_dg).clamp(0.0, (n_sig - 1) as f64 - 1e-9);
+                    let i0 = tpos as usize;
+                    let fr = tpos - i0 as f64;
+                    let sigma = self.sig_tab[i0] * (1.0 - fr) + self.sig_tab[i0 + 1] * fr;
+                    if sigma >= sigma_max {
+                        continue;
+                    }
+                    let (a_g, a_rp) = (ext_g[a], ext_rp[a]);
+                    let c_app = colour[a] + (a_g - a_rp);
+                    let xg = ((g - self.g0) * inv_dg).round();
+                    let xc = ((c_app - self.c0) * inv_dc).round();
+                    let cell = base + (xg as usize) * n_c + (xc as usize);
+                    let (p, lp) = (sfp[cell], sfl[cell]);
+                    if p <= 0.0 {
+                        continue;
+                    }
+                    let (c1, m1) = if apparent { (colour_model[a] + a_g - a_rp, ag_all[a] + a_g) } else { (colour_model[a], ag_all[a]) };
+                    let dcol = col_s - c1;
+                    let dmag = mag_s - m1;
+                    let q = (vm * dcol * dcol - cm * (dcol * dmag + dmag * dcol) + vc * dmag * dmag) * inv_det;
+                    let t = (lp + ln_wt[a]) - 0.5 * q;
+                    term[a] = t;
+                    weight[a] = p * wt[a];
+                    tot += p * wt[a];
+                    if t > best {
+                        best = t;
+                    }
+                }
+            }
+            // log A = best + ln Σ exp(term − best) over the terms within e^-50 of the maximum
+            let log_a = if best > f64::NEG_INFINITY {
+                let floor_v = _mm256_set1_pd(best - SKIP_BELOW_MAX);
+                let mut sum = 0.0f64;
+                let mut a = 0;
+                while a < n4 {
+                    let bits = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(_mm256_loadu_pd(term.as_ptr().add(a)), floor_v));
+                    if bits != 0 {
+                        for j in 0..4 {
+                            if bits & (1 << j) != 0 {
+                                sum += (term[a + j] - best).exp();
+                            }
+                        }
+                    }
+                    a += 4;
+                }
+                best + sum.ln()
+            } else {
+                f64::NEG_INFINITY
+            };
+            let log_t = if tot > 0.0 { tot.ln() } else { -700.0 };
+            emit(k, log_a - ln_norm, log_t);
         }
     }
 }

@@ -1266,10 +1266,11 @@ impl PopulationModel {
     /// `kernel` holds the stars (their order defines the rows); the extinction polynomials are dustapprox's for G and
     /// RP (`population._dustapprox_polynomials`), the colour-temperature relation `population._colour_teff_relation`.
     /// `active` lists the rows any fit may use (default all). `parallel` runs fits, folds and scan points concurrently.
+    /// `fast` uses the vectorised star loop (AVX2), equal to the exact one to rounding.
     #[new]
     #[pyo3(signature = (kernel, grid_directory, family, g_powers, g_coeffs, rp_powers, rp_coeffs, ext_grid, dwarfs_colour,
                         dwarfs_teff, giants_colour, giants_teff, active = None, r0 = 3.1, beta = 0.1, n_points = 140,
-                        q_grid = None, max_cached = 2000, parallel = true))]
+                        q_grid = None, max_cached = 2000, parallel = true, fast = false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         kernel: PyRef<'_, CmdKernel>,
@@ -1291,8 +1292,13 @@ impl PopulationModel {
         q_grid: Option<&Bound<'_, PyAny>>,
         max_cached: usize,
         parallel: bool,
+        fast: bool,
     ) -> PyResult<Self> {
-        let kernel: CmdKernel = CmdKernel::clone(&kernel);
+        let mut kernel: CmdKernel = CmdKernel::clone(&kernel);
+        if fast && !crate::kernel::fast_available() {
+            return Err(PyValueError::new_err("fast=True needs AVX2"));
+        }
+        kernel.fast = fast;
         let n = kernel.n_star;
         let active = match active {
             Some(a) => rows_from(a)?,
