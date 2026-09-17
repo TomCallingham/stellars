@@ -29,6 +29,8 @@ mod stellars {
     use crate::population::PopulationModel;
     #[pymodule_export]
     use crate::population::round_like_python;
+    #[pymodule_export]
+    use crate::population::fit_mixture_weights_columns;
 
     /// Formats the sum of two numbers as string.
     #[pyfunction]

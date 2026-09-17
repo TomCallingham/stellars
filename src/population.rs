@@ -589,7 +589,28 @@ struct Marg {
     t: Vec<[f64; 2]>,
 }
 
-type Key = (u64, u64, u64);
+type Key = (usize, u64, u64, u64);
+
+/// The stars a set of fits uses (rows of the kernel), with its own marginal cache (keyed by `id`): a cross-fit computes
+/// marginals only for its own sample, so the three cross-fits of `compatible` do not pay for each other's stars.
+struct View {
+    id: usize,
+    rows: Vec<usize>,
+    position: Vec<usize>,
+}
+
+impl View {
+    fn new(id: usize, rows: Vec<usize>, n_star: usize) -> Result<Self, String> {
+        let mut position = vec![usize::MAX; n_star];
+        for (i, &r) in rows.iter().enumerate() {
+            if r >= n_star {
+                return Err(format!("row {r} out of range"));
+            }
+            position[r] = i;
+        }
+        Ok(View { id, rows, position })
+    }
+}
 
 /// A fitted single population.
 #[derive(Clone)]
@@ -670,8 +691,8 @@ pub struct PopulationModel {
     beta: f64,
     n_points: usize,
     q_grid: Vec<f64>,
-    active: Vec<usize>,
-    position: Vec<usize>,
+    view: View,
+    next_view: AtomicUsize,
     cache: Mutex<HashMap<Key, Arc<Marg>>>,
     builds: AtomicUsize,
     parallel: bool,
@@ -750,13 +771,13 @@ impl PopulationModel {
 
     /// The marginals at exactly (feh, age, f_bhb) (callers round the key), from the cache or computed. Two threads that
     /// need the same point at once may both compute it (identical results); nothing blocks inside the kernel.
-    fn marginals_at(&self, feh: f64, age: f64, f_bhb: f64) -> Result<Arc<Marg>, String> {
-        let key = (feh.to_bits(), age.to_bits(), f_bhb.to_bits());
+    fn marginals_at(&self, v: &View, feh: f64, age: f64, f_bhb: f64) -> Result<Arc<Marg>, String> {
+        let key = (v.id, feh.to_bits(), age.to_bits(), f_bhb.to_bits());
         if let Some(hit) = self.cache.lock().map_err(|e| e.to_string())?.get(&key) {
             return Ok(hit.clone());
         }
         let atoms = self.prepare(feh, age, f_bhb)?;
-        let out = self.kernel.marginal_rows(&atoms, &self.ext_grid, &self.active);
+        let out = self.kernel.marginal_rows(&atoms, &self.ext_grid, &v.rows);
         let marg = Arc::new(Marg { a: out.iter().map(|r| [r[0], r[1]]).collect(), t: out.iter().map(|r| [r[2], r[3]]).collect() });
         let mut cache = self.cache.lock().map_err(|e| e.to_string())?;
         let entry = cache.entry(key).or_insert_with(|| {
@@ -770,9 +791,9 @@ impl PopulationModel {
         (py_round(feh, 5), py_round(age, 4))
     }
 
-    fn positions(&self, rows: &[usize]) -> Result<Vec<usize>, String> {
+    fn positions(&self, v: &View, rows: &[usize]) -> Result<Vec<usize>, String> {
         rows.iter()
-            .map(|&r| match self.position.get(r) {
+            .map(|&r| match v.position.get(r) {
                 Some(&p) if p != usize::MAX => Ok(p),
                 _ => Err(format!("row {r} is not among the model's active stars")),
             })
@@ -786,14 +807,14 @@ impl PopulationModel {
         (fun, x)
     }
 
-    fn single_nll(&self, pos: &[usize], feh: f64, age: f64, f_bhb: f64) -> Result<(f64, f64), String> {
+    fn single_nll(&self, v: &View, pos: &[usize], feh: f64, age: f64, f_bhb: f64) -> Result<(f64, f64), String> {
         let (f, a) = Self::single_key(feh, age);
-        let m = self.marginals_at(f, a, f_bhb)?;
+        let m = self.marginals_at(v, f, a, f_bhb)?;
         Ok(Self::profile(&m, pos))
     }
 
     /// Evaluate the scan points of a point fit in parallel, so the searches that follow find them cached.
-    fn prefetch_scan(&self, search: &Search, options: &[f64]) -> Result<(), String> {
+    fn prefetch_scan(&self, v: &View, search: &Search, options: &[f64]) -> Result<(), String> {
         if !self.parallel {
             return Ok(());
         }
@@ -809,14 +830,14 @@ impl PopulationModel {
         }
         points.par_iter().try_for_each(|&(f, a, o)| {
             let (f, a) = Self::single_key(f, a);
-            self.marginals_at(f, a, o).map(|_| ())
+            self.marginals_at(v, f, a, o).map(|_| ())
         })
     }
 
     /// `unions.point_fit`: scan, Nelder-Mead, field profile, curvature errors (`play::point_fit_core`'s search, with
     /// the Nelder-Mead starts and the curvature points evaluated concurrently; each start is deterministic, so the
     /// result is the sequential one).
-    fn point_fit(&self, pos: &[usize], f_bhb: f64, start: Option<(f64, f64)>, search: &Search) -> Result<Single, String> {
+    fn point_fit(&self, v: &View, pos: &[usize], f_bhb: f64, start: Option<(f64, f64)>, search: &Search) -> Result<Single, String> {
         let (feh_bounds, age_bounds) = (search.feh_bounds, search.age_bounds);
         let calls = AtomicUsize::new(0);
         let inside = |x: &[f64; 2]| feh_bounds.0 <= x[0] && x[0] <= feh_bounds.1 && age_bounds.0 <= x[1] && x[1] <= age_bounds.1;
@@ -825,7 +846,7 @@ impl PopulationModel {
                 return Ok(1e12);
             }
             calls.fetch_add(1, Ordering::Relaxed);
-            self.single_nll(pos, x[0], x[1], f_bhb).map(|r| r.0)
+            self.single_nll(v, pos, x[0], x[1], f_bhb).map(|r| r.0)
         };
         let step = [
             (feh_bounds.1 - feh_bounds.0) / (search.n_scan.0 as f64 - 1.0),
@@ -884,7 +905,7 @@ impl PopulationModel {
                 err[i] = (1.0 / curvature).sqrt();
             }
         }
-        let (nll, z) = self.single_nll(pos, x[0], x[1], f_bhb)?;
+        let (nll, z) = self.single_nll(v, pos, x[0], x[1], f_bhb)?;
         Ok(Single {
             feh: x[0],
             age: x[1],
@@ -901,14 +922,14 @@ impl PopulationModel {
     }
 
     /// `unions.single_population`: the best of the f_bhb options by likelihood (the first on a tie).
-    fn fit_single(&self, pos: &[usize], options: &[f64], start: Option<(f64, f64)>, search: &Search) -> Result<Single, String> {
+    fn fit_single(&self, v: &View, pos: &[usize], options: &[f64], start: Option<(f64, f64)>, search: &Search) -> Result<Single, String> {
         if start.is_none() {
-            self.prefetch_scan(search, options)?;
+            self.prefetch_scan(v, search, options)?;
         }
         let fits: Vec<Result<Single, String>> = if self.parallel {
-            options.par_iter().map(|&o| self.point_fit(pos, o, start, search)).collect()
+            options.par_iter().map(|&o| self.point_fit(v, pos, o, start, search)).collect()
         } else {
-            options.iter().map(|&o| self.point_fit(pos, o, start, search)).collect()
+            options.iter().map(|&o| self.point_fit(v, pos, o, start, search)).collect()
         };
         let mut best: Option<Single> = None;
         for f in fits {
@@ -921,7 +942,7 @@ impl PopulationModel {
     }
 
     /// `unions.profile_interval`: the 1σ [Fe/H] interval of the profile likelihood (age optimised at each metallicity).
-    fn profile_interval(&self, pos: &[usize], best: &Single, search: &Search) -> Result<(f64, f64), String> {
+    fn profile_interval(&self, v: &View, pos: &[usize], best: &Single, search: &Search) -> Result<(f64, f64), String> {
         let (half_width, step, level): (f64, f64, f64) = (0.8, 0.1, 0.5);
         // numpy.arange(-half_width, half_width + 1e-9, step): start + i · (second − first)
         let (start, stop) = (-half_width, half_width + 1e-9);
@@ -944,7 +965,7 @@ impl PopulationModel {
         let profile_at = |feh: f64| -> Result<f64, String> {
             let mut failure = None;
             let (fun, _, _) = brent_bounded(
-                |age| match self.single_nll(pos, feh, age, f_bhb) {
+                |age| match self.single_nll(v, pos, feh, age, f_bhb) {
                     Ok(v) => v.0,
                     Err(e) => {
                         failure = Some(e);
@@ -1066,25 +1087,35 @@ impl PopulationModel {
     }
 
     fn cross_fit_plan(&self, plan: &Plan, options: &[f64], fold_options: &[f64], profile_errors: bool, search: &Search) -> Result<CrossFit, String> {
-        let full_pos = self.positions(&plan.full)?;
+        let mut rows: Vec<usize> = plan.full.iter().chain(&plan.profile).copied().collect();
+        for (_, train) in &plan.folds {
+            if let Some(t) = train {
+                rows.extend(t.iter().copied());
+            }
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        let view = View::new(self.next_view.fetch_add(1, Ordering::Relaxed), rows, self.kernel.n_star)?;
+        let v = &view;
+        let full_pos = self.positions(v, &plan.full)?;
         let mut all_options: Vec<f64> = options.to_vec();
         for o in fold_options {
             if !all_options.contains(o) {
                 all_options.push(*o);
             }
         }
-        self.prefetch_scan(search, &all_options)?;
+        self.prefetch_scan(v, search, &all_options)?;
         let full_fit = || -> Result<Single, String> {
-            let mut full = self.fit_single(&full_pos, options, None, search)?;
+            let mut full = self.fit_single(v, &full_pos, options, None, search)?;
             if profile_errors {
-                let pos = self.positions(&plan.profile)?;
-                full.interval = Some(self.profile_interval(&pos, &full, search)?);
+                let pos = self.positions(v, &plan.profile)?;
+                full.interval = Some(self.profile_interval(v, &pos, &full, search)?);
             }
             Ok(full)
         };
         let fold_fit = |(_, train): &(Vec<usize>, Option<Vec<usize>>)| -> Result<Option<Single>, String> {
             match train {
-                Some(rows) if !plan.aic => Ok(Some(self.fit_single(&self.positions(rows)?, fold_options, None, search)?)),
+                Some(rows) if !plan.aic => Ok(Some(self.fit_single(v, &self.positions(v, rows)?, fold_options, None, search)?)),
                 _ => Ok(None),
             }
         };
@@ -1267,13 +1298,7 @@ impl PopulationModel {
             Some(a) => rows_from(a)?,
             None => (0..n).collect(),
         };
-        let mut position = vec![usize::MAX; n];
-        for (i, &r) in active.iter().enumerate() {
-            if r >= n {
-                return Err(PyValueError::new_err("active row out of range"));
-            }
-            position[r] = i;
-        }
+        let view = View::new(0, active, n).map_err(err)?;
         let ext_grid = ext_grid.as_array().to_vec();
         if ext_grid.len() < 2 {
             return Err(PyValueError::new_err("the extinction grid needs two nodes"));
@@ -1293,8 +1318,8 @@ impl PopulationModel {
                 Some(q) => f64s_from(q)?,
                 None => vec![0.5, 0.75, 1.0],
             },
-            active,
-            position,
+            view,
+            next_view: AtomicUsize::new(1),
             cache: Mutex::new(HashMap::new()),
             builds: AtomicUsize::new(0),
             parallel,
@@ -1310,7 +1335,7 @@ impl PopulationModel {
     /// The active-star marginals at one trial point, keyed as `unions.FastMarginals` keys it: (a, t), each (n_active, 2).
     fn marginals<'py>(&self, py: Python<'py>, feh: f64, age: f64, f_bhb: f64) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
         let (f, a) = Self::single_key(feh, age);
-        let m = py.detach(|| self.marginals_at(f, a, f_bhb)).map_err(err)?;
+        let m = py.detach(|| self.marginals_at(&self.view, f, a, f_bhb)).map_err(err)?;
         let a: Vec<Vec<f64>> = m.a.iter().map(|r| r.to_vec()).collect();
         let t: Vec<Vec<f64>> = m.t.iter().map(|r| r.to_vec()).collect();
         Ok((matrix(py, &a)?, matrix(py, &t)?))
@@ -1336,15 +1361,43 @@ impl PopulationModel {
         let search = Search { feh_bounds, age_bounds, n_scan, n_starts };
         let fit = py
             .detach(|| -> Result<Single, String> {
-                let pos = self.positions(&rows)?;
-                let mut fit = self.fit_single(&pos, &f_bhb_options, start, &search)?;
+                let v = &self.view;
+                let pos = self.positions(v, &rows)?;
+                let mut fit = self.fit_single(v, &pos, &f_bhb_options, start, &search)?;
                 if profile {
-                    fit.interval = Some(self.profile_interval(&pos, &fit, &search)?);
+                    fit.interval = Some(self.profile_interval(v, &pos, &fit, &search)?);
                 }
                 Ok(fit)
             })
             .map_err(err)?;
         fit.to_dict(py)
+    }
+
+    /// The profile-likelihood [Fe/H] interval around a given fit (`unions.profile_interval` alone): (lo, hi).
+    #[pyo3(name = "profile_interval", signature = (rows, feh, age, f_bhb, feh_bounds = (-2.6, 0.2), age_bounds = (8.0, 14.0)))]
+    #[allow(clippy::too_many_arguments)]
+    fn profile_interval_py<'py>(
+        &self,
+        py: Python<'py>,
+        rows: &Bound<'py, PyAny>,
+        feh: f64,
+        age: f64,
+        f_bhb: f64,
+        feh_bounds: (f64, f64),
+        age_bounds: (f64, f64),
+    ) -> PyResult<(f64, f64)> {
+        let rows = rows_from(rows)?;
+        let search = Search { feh_bounds, age_bounds, n_scan: (9, 5), n_starts: 3 };
+        let best = Single {
+            feh, age, f_bhb, ll: f64::NAN, field: f64::NAN, feh_err: f64::NAN, age_err: f64::NAN, success: true,
+            stars: rows.len(), evaluations: 0, interval: None,
+        };
+        py.detach(|| {
+            let v = &self.view;
+            let pos = self.positions(v, &rows)?;
+            self.profile_interval(v, &pos, &best, &search)
+        })
+        .map_err(err)
     }
 
     /// (2) One age with [Fe/H] ~ N(μ, σ²) plus the field (`cmdem.fit_point_spread`). `gh_nodes` and `gh_log_weights`
@@ -1373,8 +1426,8 @@ impl PopulationModel {
         let search = Search { feh_bounds, age_bounds, n_scan: (9, 5), n_starts: 3 };
         let result = py
             .detach(|| -> Result<SpreadFit, String> {
-                let pos = self.positions(&rows)?;
-                self.spread(&pos, f_bhb, &gh_nodes, &gh_log_weights, start, &search, sigma_max, &profile_sigmas)
+                let pos = self.positions(&self.view, &rows)?;
+                self.spread(&self.view, &pos, f_bhb, &gh_nodes, &gh_log_weights, start, &search, sigma_max, &profile_sigmas)
             })
             .map_err(err)?;
         let d = PyDict::new(py);
@@ -1676,6 +1729,7 @@ impl PopulationModel {
     #[allow(clippy::too_many_arguments)]
     fn spread(
         &self,
+        v: &View,
         pos: &[usize],
         f_bhb: f64,
         gh_x: &[f64],
@@ -1692,7 +1746,7 @@ impl PopulationModel {
         let marginal = |feh: f64, age: f64| -> Result<Arc<Marg>, String> {
             let (f, a) = (py_round(feh.max(-2.9).min(0.3), 2), py_round(age, 2));
             used.lock().map_err(|e| e.to_string())?.insert((f.to_bits(), a.to_bits()));
-            self.marginals_at(f, a, f_bhb)
+            self.marginals_at(v, f, a, f_bhb)
         };
         let profile = |mu: f64, age: f64, sigma: f64| -> Result<(f64, f64), String> {
             let nodes: Vec<Arc<Marg>> = gh_x.iter().map(|&x| marginal(mu + sqrt2 * sigma * x, age)).collect::<Result<_, _>>()?;
@@ -1731,7 +1785,7 @@ impl PopulationModel {
         let start = match start {
             Some(s) => s,
             None => {
-                let p = self.fit_single(pos, &[f_bhb], None, search)?;
+                let p = self.fit_single(v, pos, &[f_bhb], None, search)?;
                 (p.feh, p.age)
             }
         };
@@ -1825,6 +1879,24 @@ impl PopulationModel {
             n_isochrones,
         })
     }
+}
+
+/// `joint.fit_mixture_weights` alone, on given (star, node) columns a, t: (log π, log-likelihood, converged).
+#[pyfunction]
+#[pyo3(signature = (a, t, maxiter = 2000))]
+pub fn fit_mixture_weights_columns<'py>(
+    py: Python<'py>,
+    a: numpy::PyReadonlyArray2<'py, f64>,
+    t: numpy::PyReadonlyArray2<'py, f64>,
+    maxiter: usize,
+) -> PyResult<(Bound<'py, PyArray1<f64>>, f64, bool)> {
+    if a.as_array().dim() != t.as_array().dim() {
+        return Err(PyValueError::new_err("a and t must have the same shape"));
+    }
+    let av: Vec<Vec<f64>> = a.as_array().rows().into_iter().map(|r| r.to_vec()).collect();
+    let tv: Vec<Vec<f64>> = t.as_array().rows().into_iter().map(|r| r.to_vec()).collect();
+    let (log_pi, ll, ok, _) = py.detach(|| fit_mixture_weights(&av, &tv, maxiter));
+    Ok((PyArray1::from_vec(py, log_pi), ll, ok))
 }
 
 /// Python's round(x, digits) as this crate computes it (for tests).
