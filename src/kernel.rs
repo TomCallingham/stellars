@@ -1,0 +1,374 @@
+//! The CMD likelihood of a population for a fixed set of stars, reduced to what a point fit needs (2026-09-17).
+//!
+//! ClusteringDR4's `cmd_columns` returns log A and log T for every (star, draw, node); a point fit then appends the
+//! field column, adds the draw weights and log-sum-exps over draws in numpy, and rebuilds the per-atom extinction
+//! tables in numpy for every trial isochrone. Together those were most of a population fit. `CmdKernel` holds
+//! everything that does not change between trial points (selection function, sky pixels, E(B-V), distances, the
+//! compared photometry, covariances, draw weights, field densities) and `marginals` returns, per star, the
+//! draw-marginalised (population, field) log A and log T in one call. `extinction_table` evaluates the dustapprox
+//! polynomial tables in Rust.
+//!
+//! The per-(star, draw) arithmetic is ClusteringDR4's `cmd_columns` (single node, no segment integration, tabulated
+//! extinction), line for line; the draw marginal is `cmdem.Columns.collapse` after `_assemble_columns`.
+
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use rayon::prelude::*;
+
+/// A term more than this many nats below the running maximum changes the log-sum by < n_atom e^-50 (< 1e-18).
+const SKIP_BELOW_MAX: f64 = 50.0;
+
+/// log-sum-exp accumulated incrementally (ClusteringDR4's `LogSum`).
+struct LogSum {
+    max: f64,
+    sum: f64,
+}
+
+impl LogSum {
+    #[inline(always)]
+    fn new() -> Self {
+        LogSum { max: f64::NEG_INFINITY, sum: 0.0 }
+    }
+    #[inline(always)]
+    fn push(&mut self, v: f64) {
+        if v == f64::NEG_INFINITY {
+            return;
+        }
+        if v > self.max {
+            self.sum = self.sum * (self.max - v).exp() + 1.0;
+            self.max = v;
+        } else {
+            self.sum += (v - self.max).exp();
+        }
+    }
+    #[inline(always)]
+    fn value(&self) -> f64 {
+        if self.sum == 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            self.max + self.sum.ln()
+        }
+    }
+}
+
+/// Per-atom extinction coefficient k = A / A0 on an A0 grid from a dustapprox polynomial in (A0, R0, T_eff / 5040):
+/// Σ_j c_j A0^p_j0 R0^p_j1 t^p_j2, summed in order as `population._polynomial` does. Returns (n_atom × n_grid).
+#[pyfunction]
+pub fn extinction_table<'py>(
+    py: Python<'py>,
+    powers: PyReadonlyArray2<'py, i64>,
+    coeffs: PyReadonlyArray1<'py, f64>,
+    teff_norm: PyReadonlyArray1<'py, f64>,
+    grid: PyReadonlyArray1<'py, f64>,
+    r0: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let p = powers.as_array();
+    let c = coeffs.as_slice()?;
+    let t = teff_norm.as_slice()?;
+    let g = grid.as_slice()?;
+    if p.ncols() != 3 || p.nrows() != c.len() {
+        return Err(PyValueError::new_err("powers must be (n_term, 3) and coeffs (n_term,)"));
+    }
+    let terms: Vec<([f64; 3], f64)> = (0..c.len())
+        .map(|j| ([p[[j, 0]] as f64, p[[j, 1]] as f64, p[[j, 2]] as f64], c[j]))
+        .collect();
+    let mut out = vec![0.0; t.len() * g.len()];
+    out.par_chunks_mut(g.len()).zip(t.par_iter()).for_each(|(row, &tn)| {
+        for (gi, &a0) in g.iter().enumerate() {
+            let a = a0.max(0.01);
+            let mut total = 0.0;
+            for (pw, coef) in &terms {
+                total += coef * a.powf(pw[0]) * r0.powf(pw[1]) * tn.powf(pw[2]);
+            }
+            row[gi] = total;
+        }
+    });
+    Ok(PyArray1::from_vec(py, out))
+}
+
+/// The fixed part of a population likelihood for a set of stars; `marginals` evaluates one template on it.
+#[pyclass(unsendable, module = "stellars")]
+pub struct CmdKernel {
+    // the selection table restricted to the pixels the stars occupy (pix holds the compact row), with its logarithm
+    sf: Vec<f32>,
+    ln_sf: Vec<f64>,
+    n_g: usize,
+    n_c: usize,
+    g0: f64,
+    dg: f64,
+    c0: f64,
+    dc: f64,
+    sig_g0: f64,
+    sig_dg: f64,
+    sig_tab: Vec<f64>,
+    pix: Vec<i64>,
+    ebv: Vec<f64>,
+    dist: Vec<f64>,
+    obs: Vec<f64>,
+    cov: Option<Vec<f64>>,
+    log_w: Vec<f64>,
+    log_field: Vec<f64>,
+    n_star: usize,
+    n_draw: usize,
+    sig_c: f64,
+    sig_m: f64,
+    snr_min: f64,
+    apparent_gr: bool,
+}
+
+#[pymethods]
+impl CmdKernel {
+    /// Arguments as ClusteringDR4's `cmd_columns` takes them, plus the draw weights and field densities (n × K).
+    #[new]
+    #[pyo3(signature = (sf_p, n_g, n_c, g0, dg, c0, dc, sig_g0, sig_dg, sig_tab, ipix, ebv, dist, obs, log_w, log_field,
+                        sig_c, sig_m, snr_min, covariance = None, apparent_gr = true))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        sf_p: PyReadonlyArray1<'_, f32>,
+        n_g: usize,
+        n_c: usize,
+        g0: f64,
+        dg: f64,
+        c0: f64,
+        dc: f64,
+        sig_g0: f64,
+        sig_dg: f64,
+        sig_tab: PyReadonlyArray1<'_, f64>,
+        ipix: PyReadonlyArray1<'_, i64>,
+        ebv: PyReadonlyArray1<'_, f64>,
+        dist: PyReadonlyArray1<'_, f64>,
+        obs: PyReadonlyArray1<'_, f64>,
+        log_w: PyReadonlyArray1<'_, f64>,
+        log_field: PyReadonlyArray1<'_, f64>,
+        sig_c: f64,
+        sig_m: f64,
+        snr_min: f64,
+        covariance: Option<PyReadonlyArray1<'_, f64>>,
+        apparent_gr: bool,
+    ) -> PyResult<Self> {
+        let pix = ipix.as_slice()?.to_vec();
+        let n_star = pix.len();
+        let ebv = ebv.as_slice()?.to_vec();
+        let n_draw = if n_star > 0 { ebv.len() / n_star } else { 0 };
+        let dist = dist.as_slice()?.to_vec();
+        let obs = obs.as_slice()?.to_vec();
+        let log_w = log_w.as_slice()?.to_vec();
+        let log_field = log_field.as_slice()?.to_vec();
+        let sf = sf_p.as_slice()?.to_vec();
+        if n_draw == 0 || ebv.len() != n_star * n_draw || dist.len() != ebv.len() || log_w.len() != ebv.len()
+            || log_field.len() != ebv.len() || obs.len() != 2 * ebv.len()
+        {
+            return Err(PyValueError::new_err("ebv, dist, log_w, log_field must be (n, K) and obs (n, K, 2)"));
+        }
+        if sf.len() != 12288 * n_g * n_c {
+            return Err(PyValueError::new_err("selection table does not match (npix, n_g, n_c)"));
+        }
+        let cov = match covariance {
+            Some(c) => {
+                let v = c.as_slice()?.to_vec();
+                if v.len() != 3 * n_star {
+                    return Err(PyValueError::new_err("covariance must be (n, 3)"));
+                }
+                Some(v)
+            }
+            None => None,
+        };
+        if sig_c <= 0.0 || sig_m <= 0.0 {
+            return Err(PyValueError::new_err("positive kernel widths required"));
+        }
+        let block = n_g * n_c;
+        let mut used: Vec<i64> = pix.clone();
+        used.sort_unstable();
+        used.dedup();
+        let row_of: std::collections::HashMap<i64, usize> = used.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+        let pix: Vec<i64> = pix.iter().map(|p| row_of[p] as i64).collect();
+        let mut compact = Vec::with_capacity(used.len() * block);
+        for &p in &used {
+            let start = p as usize * block;
+            compact.extend_from_slice(&sf[start..start + block]);
+        }
+        let sf = compact;
+        let ln_sf: Vec<f64> = sf.iter().map(|&p| if p > 0.0 { (p as f64).ln() } else { f64::NEG_INFINITY }).collect();
+        Ok(CmdKernel {
+            sf,
+            ln_sf,
+            n_g,
+            n_c,
+            g0,
+            dg,
+            c0,
+            dc,
+            sig_g0,
+            sig_dg,
+            sig_tab: sig_tab.as_slice()?.to_vec(),
+            pix,
+            ebv,
+            dist,
+            obs,
+            cov,
+            log_w,
+            log_field,
+            n_star,
+            n_draw,
+            sig_c,
+            sig_m,
+            snr_min,
+            apparent_gr,
+        })
+    }
+
+    #[getter]
+    fn n_star(&self) -> usize {
+        self.n_star
+    }
+
+    /// Per star: [population, field] draw-marginalised log A and log T for one template (atoms (m, 3) in G, BP, RP;
+    /// weights (m,)) with per-atom k_G, k_RP tables (m × n_grid) on `ext_a0`. `rows` restricts the stars.
+    #[pyo3(signature = (atoms, weights, ext_a0, ext_kg, ext_krp, rows = None))]
+    #[allow(clippy::type_complexity)]
+    fn marginals<'py>(
+        &self,
+        py: Python<'py>,
+        atoms: PyReadonlyArray2<'py, f64>,
+        weights: PyReadonlyArray1<'py, f64>,
+        ext_a0: PyReadonlyArray1<'py, f64>,
+        ext_kg: PyReadonlyArray1<'py, f64>,
+        ext_krp: PyReadonlyArray1<'py, f64>,
+        rows: Option<PyReadonlyArray1<'py, i64>>,
+    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)> {
+        let at = atoms.as_array();
+        if at.ncols() != 3 {
+            return Err(PyValueError::new_err("atoms must be (m, 3)"));
+        }
+        let n_atom = at.nrows();
+        let at: Vec<[f64; 3]> = (0..n_atom).map(|a| [at[[a, 0]], at[[a, 1]], at[[a, 2]]]).collect();
+        let wt = weights.as_slice()?;
+        let grid = ext_a0.as_slice()?;
+        let kg = ext_kg.as_slice()?;
+        let kr = ext_krp.as_slice()?;
+        let n_grid = grid.len();
+        if wt.len() != n_atom || kg.len() != n_atom * n_grid || kr.len() != n_atom * n_grid || n_grid < 2 {
+            return Err(PyValueError::new_err("weights (m,) and extinction tables (m × n_grid) required"));
+        }
+        let stars: Vec<usize> = match rows {
+            Some(r) => r.as_slice()?.iter().map(|&s| s as usize).collect(),
+            None => (0..self.n_star).collect(),
+        };
+        if stars.iter().any(|&s| s >= self.n_star) {
+            return Err(PyValueError::new_err("row out of range"));
+        }
+        let ln_wt: Vec<f64> = wt.iter().map(|&w| if w > 0.0 { w.ln() } else { f64::NEG_INFINITY }).collect();
+        let mut out = vec![0.0f64; stars.len() * 4];
+        py.detach(|| {
+            out.par_chunks_mut(4).zip(stars.par_iter()).for_each(|(o, &s)| {
+                let r = self.star(s, &at, wt, &ln_wt, grid, kg, kr);
+                o.copy_from_slice(&r);
+            });
+        });
+        let mut a = Vec::with_capacity(stars.len() * 2);
+        let mut t = Vec::with_capacity(stars.len() * 2);
+        for chunk in out.chunks(4) {
+            a.push(chunk[0]);
+            a.push(chunk[1]);
+            t.push(chunk[2]);
+            t.push(chunk[3]);
+        }
+        let n = stars.len();
+        Ok((PyArray1::from_vec(py, a).reshape([n, 2])?, PyArray1::from_vec(py, t).reshape([n, 2])?))
+    }
+}
+
+impl CmdKernel {
+    /// One star: [LSE_k(logA_pop + w), LSE_k(logA_field + w), LSE_k(logT + w), LSE_k(logT + w)].
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn star(&self, s: usize, at: &[[f64; 3]], wt: &[f64], ln_wt: &[f64], grid: &[f64], kg: &[f64], kr: &[f64])
+            -> [f64; 4] {
+        let n_atom = at.len();
+        let n_grid = grid.len();
+        let (sig_c, sig_m) = (self.sig_c, self.sig_m);
+        let (vc, cm, vm) = match &self.cov {
+            Some(c) => (c[3 * s] + sig_c * sig_c, c[3 * s + 1], c[3 * s + 2] + sig_m * sig_m),
+            None => (sig_c * sig_c, 0.0, sig_m * sig_m),
+        };
+        let det = vc * vm - cm * cm;
+        let ln_norm = if self.cov.is_some() {
+            (2.0 * std::f64::consts::PI).ln() + 0.5 * det.ln()
+        } else {
+            (2.0 * std::f64::consts::PI * sig_c * sig_m).ln()
+        };
+        let base = self.pix[s] as usize * self.n_g * self.n_c;
+        let n_sig = self.sig_tab.len();
+        let (mut a_pop, mut a_fld, mut t_all) = (LogSum::new(), LogSum::new(), LogSum::new());
+        for k in 0..self.n_draw {
+            let i = s * self.n_draw + k;
+            let d = self.dist[i].max(1e-6);
+            let mu = 5.0 * (d * 100.0).log10();
+            let a0 = 3.1 * self.ebv[i];
+            let x = a0.clamp(grid[0], grid[n_grid - 1]);
+            let gi = grid.partition_point(|&v| v <= x).saturating_sub(1).min(n_grid - 2);
+            let gf = (x - grid[gi]) / (grid[gi + 1] - grid[gi]);
+            let plx_uas = 1e6 / (d * 1e3);
+            let col_s = self.obs[2 * i];
+            let mag_s = self.obs[2 * i + 1];
+            let mut acc = LogSum::new();
+            let mut tot = 0.0f64;
+            for a in 0..n_atom {
+                if wt[a] <= 0.0 {
+                    continue;
+                }
+                let [ag, _abp, arp] = at[a];
+                let a_g = (kg[a * n_grid + gi] * (1.0 - gf) + kg[a * n_grid + gi + 1] * gf) * a0;
+                let a_rp = (kr[a * n_grid + gi] * (1.0 - gf) + kr[a * n_grid + gi + 1] * gf) * a0;
+                let g_app = ag + mu + a_g;
+                let c_app = (ag - arp) + (a_g - a_rp);
+                let tpos = ((g_app.clamp(3.0, 21.0) - self.sig_g0) / self.sig_dg).clamp(0.0, (n_sig - 1) as f64 - 1e-9);
+                let i0 = tpos as usize;
+                let fr = tpos - i0 as f64;
+                let sigma = self.sig_tab[i0] * (1.0 - fr) + self.sig_tab[i0 + 1] * fr;
+                if plx_uas / sigma <= self.snr_min {
+                    continue;
+                }
+                let ig = ((g_app - self.g0) / self.dg).round();
+                let ic = ((c_app - self.c0) / self.dc).round();
+                if ig < 0.0 || ig >= self.n_g as f64 || ic < 0.0 || ic >= self.n_c as f64 {
+                    continue;
+                }
+                let cell = base + (ig as usize) * self.n_c + (ic as usize);
+                let p = self.sf[cell] as f64;
+                if p <= 0.0 {
+                    continue;
+                }
+                let w = p * wt[a];
+                if w <= 0.0 {
+                    continue;
+                }
+                tot += w;
+                // ln w = ln p + ln wt, from tables; a term more than e^-50 below the running maximum is not added
+                let ln_w = self.ln_sf[cell] + ln_wt[a];
+                let (c1, m1) = if self.apparent_gr {
+                    (ag - arp + a_g - a_rp, ag + a_g)
+                } else {
+                    (at[a][1] - at[a][2], ag)
+                };
+                let dcol = col_s - c1;
+                let dmag = mag_s - m1;
+                let q = (vm * dcol * dcol - cm * (dcol * dmag + dmag * dcol) + vc * dmag * dmag) / det;
+                let term = ln_w - 0.5 * q;
+                if term > acc.max - SKIP_BELOW_MAX {
+                    acc.push(term);
+                }
+            }
+            let log_a = (acc.value() - ln_norm).max(-1e6);
+            let log_t = if tot > 0.0 { tot.ln() } else { -700.0 };
+            let log_field = (self.log_field[i] + log_t).max(-1e6);
+            let w = self.log_w[i];
+            a_pop.push(log_a + w);
+            a_fld.push(log_field + w);
+            t_all.push(log_t + w);
+        }
+        let t = t_all.value();
+        [a_pop.value(), a_fld.value(), t, t]
+    }
+}

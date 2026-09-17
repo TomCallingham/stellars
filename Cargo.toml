@@ -10,3 +10,14 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = "0.27.0"
+# play.rs (isochrone grid, 2026-09-16): numpy interop and native BaSTI parquet reads
+numpy = "0.27.0"
+parquet = { version = "60.0.0", default-features = false, features = ["arrow", "snap", "zstd"] }
+arrow-array = "60.0.0"
+arrow-schema = "60.0.0"
+# kernel.rs: per-star parallelism
+rayon = "1.11"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
