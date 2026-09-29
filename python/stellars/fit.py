@@ -50,9 +50,13 @@ def fitting_robust(
     sort_dist = np.sort(np.sqrt(dist_2))
     ks_dist = np.linspace(0, sort_dist[-1], obs_x.shape[0]) - sort_dist
     ks_dist[:ind_percent] = 0
-    ind_max = np.argmax(ks_dist)
-
-    p_max = 100 * (ind_max / n)
+    if ks_dist.max() > 0:
+        ind_max = np.argmax(ks_dist)
+        p_max = 100 * (ind_max / n)
+    else:
+        # No kink beyond the floor. argmax of the zeroed entries would return 0 (p_max = 0, a fit to the single closest star);
+        # the last entry is always 0 by construction, so this is every n <= 9 at p_min = 80.
+        p_max = p_min
 
     if verbose:
         print(f"Fitting with p_max:{p_max:.1f}")
