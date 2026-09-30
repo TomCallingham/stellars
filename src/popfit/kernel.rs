@@ -37,8 +37,8 @@ fn quad(a: &[f64], d0: f64, d1: f64, d2: f64) -> f64 {
 /// pop_terms(X (n, 3), A (n, 3, 3), half_width (n), tx (K, 3) sorted by column 1, tw (K), seq (K) as 0/1, k_sigma, n_threads = 0,
 /// far_sigma = 0) -> (like (n), minq (n)); n_threads 0 = rayon's global pool, otherwise a pool of that size.
 /// far_sigma > 0 (the far-star shortcut): a star whose closest point in its window is beyond far_sigma skips the full-template fallback
-/// and returns its window sum (a lower bound; every skipped term is < exp(-far_sigma^2 / 2) of its weight) and minq >= far_sigma^2
-/// (points outside the window are beyond k_sigma, so the star is truly beyond far_sigma when far_sigma <= k_sigma)
+/// and the exp over the full template: it returns its window sum (a lower bound, off only for stars > k_sigma from every point) and its
+/// EXACT smallest q to the sequence (a q-only scan), so distances and any cut on them are unchanged
 #[pyfunction]
 #[pyo3(signature = (x, a, half_width, tx, tw, seq, k_sigma, n_threads = 0, far_sigma = 0.0))]
 #[allow(clippy::too_many_arguments)]
@@ -118,7 +118,18 @@ pub fn pop_terms<'py>(
                 let (like, minq, minq_all) = scan(lo, hi);
                 let far_q = far_sigma * far_sigma;
                 if far_sigma > 0.0 && far_sigma <= k_sigma && hi > lo && minq_all > far_q {
-                    return (like, minq.max(far_q));      // the far-star shortcut: beyond far_sigma, no full scan
+                    // the far-star shortcut: no exp over the full template - only a q scan, so the sequence distance stays exact
+                    // (the likelihood is the window sum: exact to the skipped terms, a lower bound only for stars >k_sigma from every point)
+                    let mut minq_full = f64::INFINITY;
+                    for j in 0..k {
+                        if sq[j] {
+                            let q = quad(am, x0 - t[j][0], x1 - t[j][1], x2 - t[j][2]);
+                            if q < minq_full {
+                                minq_full = q;
+                            }
+                        }
+                    }
+                    return (like, minq_full);
                 }
                 if hi <= lo || minq_all > 0.5 * q_cut || !(minq <= 0.5 * q_cut) {
                     let (like, minq, _) = scan(0, k);
