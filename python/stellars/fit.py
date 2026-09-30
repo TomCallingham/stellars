@@ -54,9 +54,11 @@ def fitting_robust(
         ind_max = np.argmax(ks_dist)
         p_max = 100 * (ind_max / n)
     else:
-        # No kink beyond the floor. argmax of the zeroed entries would return 0 (p_max = 0, a fit to the single closest star);
-        # the last entry is always 0 by construction, so this is every n <= 9 at p_min = 80.
-        p_max = p_min
+        # No kink beyond the floor: fit ALL the stars (p_max = 100), not the p_min fraction (Tom, 2026-09-30: "if no kink is found, it should
+        # fall back on using all stars, not the default fraction"). argmax of the zeroed entries would return 0 (p_max = 0, a fit to the
+        # single closest star); the last entry is always 0 by construction, so this is every n <= 9 at p_min = 80. Before 2026-09-30 this
+        # fell back to p_max = p_min (b195b83).
+        p_max = 100.0
 
     if verbose:
         print(f"Fitting with p_max:{p_max:.1f}")
