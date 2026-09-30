@@ -11,6 +11,23 @@
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
 use pyo3::prelude::*;
 use rayon::prelude::*;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// the second pass keeps terms within DQ of the star's smallest q: dropped terms are < exp(-DQ/2) = 1e-13 of the largest one
+const DQ: f64 = 60.0;
+
+/// one rayon pool per requested size, built on first use and reused (building a pool per call cost ~1 ms: most of a small call)
+fn pool(n_threads: usize) -> Option<Arc<rayon::ThreadPool>> {
+    static POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+    let mut map = POOLS.get_or_init(|| Mutex::new(HashMap::new())).lock().ok()?;
+    if let Some(p) = map.get(&n_threads) {
+        return Some(p.clone());
+    }
+    let p = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(n_threads).build().ok()?);
+    map.insert(n_threads, p.clone());
+    Some(p)
+}
 
 #[inline]
 fn quad(a: &[f64], d0: f64, d1: f64, d2: f64) -> f64 {
@@ -69,18 +86,25 @@ pub fn pop_terms<'py>(
                     return (0.0, f64::NAN);
                 }
                 let am = &am[i];
+                // two passes: the smallest q (no exp), then exp only where q < q_min + DQ (the rest is < exp(-DQ/2) of the largest term)
                 let scan = |lo: usize, hi: usize| {
-                    let mut like = 0.0;
                     let mut minq = f64::INFINITY;
                     let mut minq_all = f64::INFINITY;
                     for j in lo..hi {
                         let q = quad(am, x0 - t[j][0], x1 - t[j][1], x2 - t[j][2]);
-                        like += w[j] * (-0.5 * q).exp();
                         if q < minq_all {
                             minq_all = q;
                         }
                         if sq[j] && q < minq {
                             minq = q;
+                        }
+                    }
+                    let q_top = minq_all + DQ;
+                    let mut like = 0.0;
+                    for j in lo..hi {
+                        let q = quad(am, x0 - t[j][0], x1 - t[j][1], x2 - t[j][2]);
+                        if q < q_top {
+                            like += w[j] * (-0.5 * q).exp();
                         }
                     }
                     (like, minq, minq_all)
@@ -100,9 +124,9 @@ pub fn pop_terms<'py>(
         if n_threads == 0 {
             run()
         } else {
-            match rayon::ThreadPoolBuilder::new().num_threads(n_threads).build() {
-                Ok(pool) => pool.install(run),
-                Err(_) => run(),
+            match pool(n_threads) {
+                Some(p) => p.install(run),
+                None => run(),
             }
         }
     });
