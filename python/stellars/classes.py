@@ -139,7 +139,7 @@ class IsochroneFamily:
             self, obs_x, p_start=p_start, p_min=p_min, verbose=verbose
         )
 
-    def fit_robust_filter(self, obs_x, filter_x=None, p_start=80, p_min=80, min_dist=0.1, bhb_dist=None, verbose=True):
+    def fit_robust_filter(self, obs_x, filter_x=None, p_start=80, p_min=80, min_dist=0.05, bhb_dist=None, verbose=True):
         return fitting_robust_filter(
             self, obs_x, filter_x=filter_x, p_start=p_start, p_min=p_min, min_dist=min_dist, bhb_dist=bhb_dist, verbose=verbose
         )

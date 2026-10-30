@@ -80,7 +80,7 @@ def distance_bhb_decam(obs_x):
 
 
 def fitting_robust_filter(
-    IsoFam: "IsochroneFamily", obs_x, filter_x=None, p_start=80, p_min=80, min_dist=0.1, bhb_dist=None, verbose=True
+    IsoFam: "IsochroneFamily", obs_x, filter_x=None, p_start=80, p_min=80, min_dist=0.05, bhb_dist=None, verbose=True
 ):
     """The robust fit's CMD outliers as a cut. fitting_robust on obs_x picks the isochrone from the obs_x stars inside p_max (the kink in
     their sorted distances); the stars beyond it are the outliers fitting_percent caps. A star passes if its distance to that isochrone
