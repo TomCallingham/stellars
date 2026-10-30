@@ -139,9 +139,11 @@ class IsochroneFamily:
             self, obs_x, p_start=p_start, p_min=p_min, verbose=verbose
         )
 
-    def fit_robust_filter(self, obs_x, filter_x=None, p_start=80, p_min=80, min_dist=0.01, max_dist=None, bhb_dist=None, verbose=True):
+    def fit_robust_filter(self, obs_x, filter_x=None, p_start=80, p_min=80, min_dist=0.01, max_dist=None, bhb_dist=None, verbose=True,
+                          obs_err=None, filter_err=None):
         return fitting_robust_filter(
-            self, obs_x, filter_x=filter_x, p_start=p_start, p_min=p_min, min_dist=min_dist, max_dist=max_dist, bhb_dist=bhb_dist, verbose=verbose
+            self, obs_x, filter_x=filter_x, p_start=p_start, p_min=p_min, min_dist=min_dist, max_dist=max_dist, bhb_dist=bhb_dist, verbose=verbose,
+            obs_err=obs_err, filter_err=filter_err,
         )
 
     def distance_tree(self, obs_x, iso_ind):

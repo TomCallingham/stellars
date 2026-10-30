@@ -26,11 +26,14 @@ def fitting_med(IsoFam: "IsochroneFamily", obs_x):
     return d2s, ind_iso_best, iso_best
 
 
-def fitting_percent(IsoFam: "IsochroneFamily", obs_x, p=75):
+def fitting_percent(IsoFam: "IsochroneFamily", obs_x, p=75, obs_err=None):
+    """obs_err (optional, one per row): distances are divided by it (distance / error throughout)"""
     d2s = np.zeros(len(IsoFam.files), dtype=float)
     # N = obs_x.shape[0]
     for i, tree in enumerate(IsoFam.mag_col_trees):
         dist_2 = tree.query(obs_x, sqr_dists=True)[0]
+        if obs_err is not None:
+            dist_2 = dist_2 / obs_err**2
         d2_cut = np.nanpercentile(dist_2, [p])
         dist_2[d2_cut < dist_2] = d2_cut
         d2s[i] = np.mean(dist_2)
@@ -40,13 +43,15 @@ def fitting_percent(IsoFam: "IsochroneFamily", obs_x, p=75):
 
 
 def fitting_robust(
-    IsoFam: "IsochroneFamily", obs_x, p_start=75, p_min=50, verbose=True
+    IsoFam: "IsochroneFamily", obs_x, p_start=75, p_min=50, verbose=True, obs_err=None
 ):
-    ind_iso_best = fitting_percent(IsoFam, obs_x, p=p_start)[1]
+    ind_iso_best = fitting_percent(IsoFam, obs_x, p=p_start, obs_err=obs_err)[1]
 
     n = obs_x.shape[0]
     ind_percent = int(np.ceil(n * p_min / 100))
     dist_2 = IsoFam.mag_col_trees[ind_iso_best].query(obs_x, sqr_dists=True)[0]
+    if obs_err is not None:
+        dist_2 = dist_2 / obs_err**2
     sort_dist = np.sort(np.sqrt(dist_2))
     ks_dist = np.linspace(0, sort_dist[-1], obs_x.shape[0]) - sort_dist
     ks_dist[:ind_percent] = 0
@@ -62,7 +67,7 @@ def fitting_robust(
 
     if verbose:
         print(f"Fitting with p_max:{p_max:.1f}")
-    d2s, ind_iso_best, iso_best = fitting_percent(IsoFam, obs_x, p_max)
+    d2s, ind_iso_best, iso_best = fitting_percent(IsoFam, obs_x, p_max, obs_err=obs_err)
     return d2s, ind_iso_best, iso_best, p_max
 
 
@@ -80,7 +85,8 @@ def distance_bhb_decam(obs_x):
 
 
 def fitting_robust_filter(
-    IsoFam: "IsochroneFamily", obs_x, filter_x=None, p_start=80, p_min=80, min_dist=0.01, max_dist=None, bhb_dist=None, verbose=True
+    IsoFam: "IsochroneFamily", obs_x, filter_x=None, p_start=80, p_min=80, min_dist=0.01, max_dist=None, bhb_dist=None, verbose=True,
+    obs_err=None, filter_err=None,
 ):
     """The robust fit's CMD outliers as a cut. fitting_robust on obs_x picks the isochrone from the obs_x stars inside p_max (the kink in
     their sorted distances); the stars beyond it are the outliers fitting_percent caps. A star passes if its distance to that isochrone
@@ -88,19 +94,27 @@ def fitting_robust_filter(
     fits well from losing its outer 100 - p_max per cent; max_dist (mag, optional) caps it, so a scattered population cannot widen its own
     cut. bhb_dist (mag, DECam only): a star also passes if it is within bhb_dist of the
     empirical BHB ridge (distance_bhb_decam), since the model's HB colour need not match the population's. Returns the boolean filter for
-    filter_x (default obs_x; rows with non-finite magnitudes are False), ind_iso_best, iso_best, p_max and d_cut."""
+    filter_x (default obs_x; rows with non-finite magnitudes are False), ind_iso_best, iso_best, p_max and d_cut.
+    obs_err / filter_err (optional, one error per row of obs_x / filter_x; filter_err defaults to obs_err when filter_x is obs_x): every
+    distance - the fit, the kink, the cut, min_dist, max_dist and bhb_dist - is then distance / error; rows with a non-finite error fail."""
     obs_x = np.asarray(obs_x, dtype=np.float64)
-    finite = np.isfinite(obs_x).all(axis=1)
+    obs_scale = np.ones(obs_x.shape[0]) if obs_err is None else np.asarray(obs_err, dtype=np.float64)
+    finite = np.isfinite(obs_x).all(axis=1) & np.isfinite(obs_scale)
     _, ind_iso_best, iso_best, p_max = fitting_robust(
-        IsoFam, np.ascontiguousarray(obs_x[finite]), p_start=p_start, p_min=p_min, verbose=verbose
+        IsoFam, np.ascontiguousarray(obs_x[finite]), p_start=p_start, p_min=p_min, verbose=verbose,
+        obs_err=None if obs_err is None else obs_scale[finite],
     )
-    d_cut = max(np.sqrt(np.nanpercentile(IsoFam.distance_tree(obs_x, ind_iso_best), p_max)), min_dist)
+    d_cut = max(np.sqrt(np.nanpercentile(IsoFam.distance_tree(obs_x, ind_iso_best) / obs_scale**2, p_max)), min_dist)
     if max_dist is not None:
         d_cut = min(d_cut, max_dist)
-    filter_x = obs_x if filter_x is None else np.asarray(filter_x, dtype=np.float64)
-    d2 = IsoFam.distance_tree(filter_x, ind_iso_best)
+    if filter_x is None:
+        filter_x, filter_scale = obs_x, obs_scale
+    else:
+        filter_x = np.asarray(filter_x, dtype=np.float64)
+        filter_scale = np.ones(filter_x.shape[0]) if obs_err is None else np.asarray(filter_err, dtype=np.float64)
+    d2 = IsoFam.distance_tree(filter_x, ind_iso_best) / filter_scale**2
     keep = np.isfinite(d2) & (d2 <= d_cut**2)
     if bhb_dist is not None:
         assert IsoFam.system == "decam", "the BHB ridge is DECam (g, r)"
-        keep |= distance_bhb_decam(filter_x) <= bhb_dist
+        keep |= distance_bhb_decam(filter_x) / filter_scale <= bhb_dist
     return keep, ind_iso_best, iso_best, p_max, d_cut
