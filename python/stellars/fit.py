@@ -80,12 +80,13 @@ def distance_bhb_decam(obs_x):
 
 
 def fitting_robust_filter(
-    IsoFam: "IsochroneFamily", obs_x, filter_x=None, p_start=80, p_min=80, min_dist=0.01, bhb_dist=None, verbose=True
+    IsoFam: "IsochroneFamily", obs_x, filter_x=None, p_start=80, p_min=80, min_dist=0.01, max_dist=None, bhb_dist=None, verbose=True
 ):
     """The robust fit's CMD outliers as a cut. fitting_robust on obs_x picks the isochrone from the obs_x stars inside p_max (the kink in
     their sorted distances); the stars beyond it are the outliers fitting_percent caps. A star passes if its distance to that isochrone
     is within d_cut = max(the p_max-th percentile obs_x distance, min_dist): the floor min_dist (mag) keeps a population the isochrone
-    fits well from losing its outer 100 - p_max per cent. bhb_dist (mag, DECam only): a star also passes if it is within bhb_dist of the
+    fits well from losing its outer 100 - p_max per cent; max_dist (mag, optional) caps it, so a scattered population cannot widen its own
+    cut. bhb_dist (mag, DECam only): a star also passes if it is within bhb_dist of the
     empirical BHB ridge (distance_bhb_decam), since the model's HB colour need not match the population's. Returns the boolean filter for
     filter_x (default obs_x; rows with non-finite magnitudes are False), ind_iso_best, iso_best, p_max and d_cut."""
     obs_x = np.asarray(obs_x, dtype=np.float64)
@@ -94,6 +95,8 @@ def fitting_robust_filter(
         IsoFam, np.ascontiguousarray(obs_x[finite]), p_start=p_start, p_min=p_min, verbose=verbose
     )
     d_cut = max(np.sqrt(np.nanpercentile(IsoFam.distance_tree(obs_x, ind_iso_best), p_max)), min_dist)
+    if max_dist is not None:
+        d_cut = min(d_cut, max_dist)
     filter_x = obs_x if filter_x is None else np.asarray(filter_x, dtype=np.float64)
     d2 = IsoFam.distance_tree(filter_x, ind_iso_best)
     keep = np.isfinite(d2) & (d2 <= d_cut**2)
