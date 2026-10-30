@@ -7,7 +7,7 @@ import os
 from pykdtree.kdtree import KDTree
 from tqdm import tqdm
 from .config import folder_parquet
-from .fit import fitting_mean, fitting_med, fitting_percent, fitting_robust
+from .fit import fitting_mean, fitting_med, fitting_percent, fitting_robust, fitting_robust_filter
 from .pregrid import download_pregrid
 
 from concurrent.futures import ThreadPoolExecutor
@@ -137,6 +137,11 @@ class IsochroneFamily:
     def fit_robust(self, obs_x, p_start=80, p_min=80, verbose=True):
         return fitting_robust(
             self, obs_x, p_start=p_start, p_min=p_min, verbose=verbose
+        )
+
+    def fit_robust_filter(self, obs_x, filter_x=None, p_start=80, p_min=80, verbose=True):
+        return fitting_robust_filter(
+            self, obs_x, filter_x=filter_x, p_start=p_start, p_min=p_min, verbose=verbose
         )
 
     def distance_tree(self, obs_x, iso_ind):

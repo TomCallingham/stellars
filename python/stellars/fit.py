@@ -64,3 +64,21 @@ def fitting_robust(
         print(f"Fitting with p_max:{p_max:.1f}")
     d2s, ind_iso_best, iso_best = fitting_percent(IsoFam, obs_x, p_max)
     return d2s, ind_iso_best, iso_best, p_max
+
+
+def fitting_robust_filter(
+    IsoFam: "IsochroneFamily", obs_x, filter_x=None, p_start=80, p_min=80, verbose=True
+):
+    """The robust fit's CMD outliers as a cut. fitting_robust on obs_x picks the isochrone from the obs_x stars inside p_max (the kink in
+    their sorted distances); the stars beyond it are the outliers fitting_percent caps. A star passes if its squared distance to that
+    isochrone is within the p_max-th percentile of obs_x's (fitting_percent's cap). Returns the boolean filter for filter_x (default
+    obs_x; rows with non-finite magnitudes are False), with ind_iso_best, iso_best and p_max."""
+    obs_x = np.asarray(obs_x, dtype=np.float64)
+    finite = np.isfinite(obs_x).all(axis=1)
+    _, ind_iso_best, iso_best, p_max = fitting_robust(
+        IsoFam, np.ascontiguousarray(obs_x[finite]), p_start=p_start, p_min=p_min, verbose=verbose
+    )
+    d2_cut = np.nanpercentile(IsoFam.distance_tree(obs_x, ind_iso_best), p_max)
+    filter_x = obs_x if filter_x is None else np.asarray(filter_x, dtype=np.float64)
+    d2 = IsoFam.distance_tree(filter_x, ind_iso_best)
+    return np.isfinite(d2) & (d2 <= d2_cut), ind_iso_best, iso_best, p_max
