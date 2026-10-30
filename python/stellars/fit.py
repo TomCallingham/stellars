@@ -66,14 +66,28 @@ def fitting_robust(
     return d2s, ind_iso_best, iso_best, p_max
 
 
+def distance_bhb_decam(obs_x):
+    """distance (mag) of each absolute DECam (g, r) row to the empirical BHB ridge (cmd.bhb_locus_decam, Bystrom et al.); NaN rows NaN"""
+    from pykdtree.kdtree import KDTree
+    from .cmd import bhb_locus_decam
+    col, mr = bhb_locus_decam()
+    tree = KDTree(np.ascontiguousarray(np.stack([mr + col, mr], axis=-1), dtype=np.float64))
+    obs_x = np.asarray(obs_x, dtype=np.float64)
+    finite = np.isfinite(obs_x).all(axis=1)
+    dist = np.full(obs_x.shape[0], np.nan)
+    dist[finite] = tree.query(np.ascontiguousarray(obs_x[finite]))[0]
+    return dist
+
+
 def fitting_robust_filter(
-    IsoFam: "IsochroneFamily", obs_x, filter_x=None, p_start=80, p_min=80, min_dist=0.1, verbose=True
+    IsoFam: "IsochroneFamily", obs_x, filter_x=None, p_start=80, p_min=80, min_dist=0.1, bhb_dist=None, verbose=True
 ):
     """The robust fit's CMD outliers as a cut. fitting_robust on obs_x picks the isochrone from the obs_x stars inside p_max (the kink in
     their sorted distances); the stars beyond it are the outliers fitting_percent caps. A star passes if its distance to that isochrone
     is within d_cut = max(the p_max-th percentile obs_x distance, min_dist): the floor min_dist (mag) keeps a population the isochrone
-    fits well from losing its outer 100 - p_max per cent. Returns the boolean filter for filter_x (default obs_x; rows with non-finite
-    magnitudes are False), ind_iso_best, iso_best, p_max and d_cut."""
+    fits well from losing its outer 100 - p_max per cent. bhb_dist (mag, DECam only): a star also passes if it is within bhb_dist of the
+    empirical BHB ridge (distance_bhb_decam), since the model's HB colour need not match the population's. Returns the boolean filter for
+    filter_x (default obs_x; rows with non-finite magnitudes are False), ind_iso_best, iso_best, p_max and d_cut."""
     obs_x = np.asarray(obs_x, dtype=np.float64)
     finite = np.isfinite(obs_x).all(axis=1)
     _, ind_iso_best, iso_best, p_max = fitting_robust(
@@ -82,4 +96,8 @@ def fitting_robust_filter(
     d_cut = max(np.sqrt(np.nanpercentile(IsoFam.distance_tree(obs_x, ind_iso_best), p_max)), min_dist)
     filter_x = obs_x if filter_x is None else np.asarray(filter_x, dtype=np.float64)
     d2 = IsoFam.distance_tree(filter_x, ind_iso_best)
-    return np.isfinite(d2) & (d2 <= d_cut**2), ind_iso_best, iso_best, p_max, d_cut
+    keep = np.isfinite(d2) & (d2 <= d_cut**2)
+    if bhb_dist is not None:
+        assert IsoFam.system == "decam", "the BHB ridge is DECam (g, r)"
+        keep |= distance_bhb_decam(filter_x) <= bhb_dist
+    return keep, ind_iso_best, iso_best, p_max, d_cut
