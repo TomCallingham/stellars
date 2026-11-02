@@ -54,9 +54,13 @@ def fitting_robust(
         dist_2 = dist_2 / obs_err**2
     sort_dist = np.sort(np.sqrt(dist_2))
     ks_dist = np.linspace(0, sort_dist[-1], obs_x.shape[0]) - sort_dist
-    ks_dist[:ind_percent] = 0
-    if ks_dist.max() > 0:
-        ind_max = np.argmax(ks_dist)
+    if ks_dist.max() > 0 and np.argmax(ks_dist) < ind_percent:
+        # The kink asks to cut more stars than the p_min floor allows: cut at the floor instead (Tom, 2026-11-02: "if it wants to cut at 60%,
+        # under the max of 80%, it should instead cut at the max"). Before, the kink search was restricted to the stars above the floor, and with
+        # few stars the kink there compared the line with the first outlier itself (T2-058: 13 stars, 2 blue dwarfs) and fell back to ALL stars.
+        p_max = p_min
+    elif ks_dist[ind_percent:].max(initial=0) > 0:
+        ind_max = ind_percent + np.argmax(ks_dist[ind_percent:])
         p_max = 100 * (ind_max / n)
     else:
         # No kink beyond the floor: fit ALL the stars (p_max = 100), not the p_min fraction (Tom, 2026-09-30: "if no kink is found, it should
