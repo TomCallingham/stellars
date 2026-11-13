@@ -109,21 +109,33 @@ class IsochroneFamily:
         Build per-isochrone (col, mag) arrays and optionally cKDTrees.
         reads min  from parquet
         """
-        n = len(self.files)
-
-        # Preallocate list to keep ordering stable
-        tree_list = [None] * n  # type: ignore[list-item]
-
-        def job(ind_iso):
-            x = self._read_iso_fit_X(ind_iso, dtype=dtype)
-            return KDTree(x)
-
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            for i, xy in enumerate(ex.map(job, range(n))):
-                tree_list[i] = xy
-
-        self._mag_col_trees = tree_list
+        # one packed file per family (packed_fit_X): opening the ~5000 small isochrone files cold on the cluster's CephFS takes
+        # 0.5-9 s each (3.6 ms when cached), i.e. hours per worker on a node that has not read them before - the PopFit "deadlock"
+        xs = self.packed_fit_X(workers=workers)
+        self._mag_col_trees = [KDTree(x.astype(dtype)) for x in xs]
         print("Trees built!")
+
+    def _packed_file(self) -> Path:
+        return self.family_folder.joinpath(f"{self.model}_{self.system}_fitX_{'_'.join(self.fit_cols)}.npz")
+
+    def packed_fit_X(self, workers: int = 8) -> list[np.ndarray]:
+        """Every isochrone's fit columns (float64, as stored), in self.files order, from the family's packed .npz; written once
+        (atomically, so concurrent workers are safe) from the individual files if missing or built for a different file list."""
+        packed = self._packed_file()
+        if packed.is_file():
+            with np.load(packed, allow_pickle=False) as npz:
+                if np.array_equal(npz["files"], self.files.astype(str)):
+                    x, offsets = npz["x"], npz["offsets"]
+                    return [x[offsets[i]:offsets[i + 1]] for i in range(len(self.files))]
+            print(f"{packed.name}: file list differs from the family, repacking")
+        print(f"packing {len(self.files)} isochrones into {packed.name} (once)...")
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            xs = list(ex.map(lambda i: self._read_iso_fit_X(i, dtype=np.float64), range(len(self.files))))
+        offsets = np.concatenate([[0], np.cumsum([len(x) for x in xs])])
+        tmp = packed.with_name(f"{packed.stem}.{os.getpid()}.tmp.npz")
+        np.savez(tmp, x=np.concatenate(xs), offsets=offsets, files=self.files.astype(str))
+        os.replace(tmp, packed)
+        return xs
 
     def fit_mean(self, obs_x):
         return fitting_mean(self, obs_x)
